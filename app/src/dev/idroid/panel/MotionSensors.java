@@ -147,6 +147,9 @@ final class MotionSensors implements SensorEventListener {
     private long rateTime, accelerationTime;
     private final float[] quaternion = new float[4];
     private final SensorEventListener motion = new SensorEventListener() {
+        // PanelLink serializes the sample before returning.
+        private final float[] m = new float[10];
+
         @Override
         public void onSensorChanged(SensorEvent e) {
             // Keep cached rate and userAcceleration in natural sensor coordinates and
@@ -165,7 +168,7 @@ final class MotionSensors implements SensorEventListener {
             }
             int rot = displayRotation();
             SensorManager.getQuaternionFromVector(quaternion, e.values);  // w, x, y, z
-            float[] m = new float[10];
+            java.util.Arrays.fill(m, 4, 10, 0f);
             MotionAxes.remapQuaternion(rot, quaternion, m);
             if (Math.abs(e.timestamp - rateTime) < 100_000_000L) {
                 m[4] = MotionAxes.remapX(rot, lastRate[0], lastRate[1]);

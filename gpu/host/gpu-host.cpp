@@ -1057,6 +1057,13 @@ class Host {
     }
   }
 
+  // Ring space has no dedicated wakeup. Keep short stalls responsive, then
+  // back off progressively while the consumer is still behind.
+  static void wait_for_space(unsigned spins) {
+    static constexpr unsigned delays_us[] = {50, 100, 250, 500, 1000};
+    std::this_thread::sleep_for(std::chrono::microseconds(delays_us[std::min(spins / 8, 4u)]));
+  }
+
   // Posts `message` (its header's type set) on the control ring as the kext's postLifecycle
   // does, stamping its size and seqno, and waits for its answer of `reply_type` where that is
   // not 0: until it comes, or `gone` says the asker has (kIOReturnAborted; the message is
@@ -1076,10 +1083,10 @@ class Host {
       const uint64_t left = data - produced_ % data;
       const uint64_t pad = left < message.size() ? left : 0;
       // Room for it: the host takes the ring as it is rung.
-      for (int spins = 0; data - (produced_ - load64(ring0_submit() + kConsumer)) < pad + message.size();
+      for (unsigned spins = 0; data - (produced_ - load64(ring0_submit() + kConsumer)) < pad + message.size();
            spins++) {
         if (load32(ring0_submit() + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
-        std::this_thread::sleep_for(std::chrono::microseconds(spins < 100 ? 50 : 1000));
+        wait_for_space(spins);
       }
       if (pad) {
         uint32_t words[2] = {RGFX_MSG_PAD, static_cast<uint32_t>(pad)};
@@ -1134,11 +1141,11 @@ class Host {
       const uint64_t left = data - produced_ % data;
       const uint64_t pad = left < h.size ? left : 0;
       // Room for it: the host takes what is published so far as the ring is rung.
-      for (int spins = 0; data - (produced_ - load64(ring0_submit() + kConsumer)) < pad + h.size; spins++) {
+      for (unsigned spins = 0; data - (produced_ - load64(ring0_submit() + kConsumer)) < pad + h.size; spins++) {
         store64(ring0_submit() + kProducer, produced_);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         if (load32(ring0_submit() + kConsumerIdle) == 1) write_reg(RGFX_REG_DOORBELL, RGFX_CONTROL_RING_ID);
-        std::this_thread::sleep_for(std::chrono::microseconds(spins < 100 ? 50 : 1000));
+        wait_for_space(spins);
       }
       if (pad) {
         uint32_t words[2] = {RGFX_MSG_PAD, static_cast<uint32_t>(pad)};
@@ -3103,7 +3110,10 @@ class Host {
     if (surface == refused_surface_) return kIOReturnUnsupported;
     const uint64_t seqno = post_present(surface);
     auto pending = copies_.emplace(seqno, CopyState::kPending).first;
-    display_out_->note_presented();
+    // Battery saver can lower the layer request during a boot. Relax the hint
+    // without changing the guest clock, swap ordering or the copy deadline.
+    const uint32_t requested = display_out_->note_presented();
+    if (period_ns && requested > period_ns) period_ns = requested;
     copy_changed_.wait_for(hold, std::chrono::milliseconds(kPresentDrawnMs),
                            [&] { return pending->second != CopyState::kPending; });
     const CopyState state = pending->second;

@@ -23,7 +23,9 @@
 //              With flags 0 the frame is already safe to reuse. A mismatched packet never
 //              releases the frame.
 //   showing:   'IDSH', 1 or 0, supports release fences (1 or 0). Sent at connection and at
-//              each surface change. The next word is the protocol version. Version 1 apps
+//              each surface or requested rate change. The next word is the protocol version.
+//              The optional last word is the requested period in ns (zero if unknown),
+//              for performance hints only. Version 1 apps
 //              mark attached release fences and acknowledge only after release. A host that
 //              requires version 1 uses the copied panel link with older apps.
 //

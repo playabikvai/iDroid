@@ -118,14 +118,27 @@ void test_frame_policy() {
   fake.now += 10000000;
   hint.report(3000000, 16000000);
   check(fake.targets == std::vector<int64_t>({6000000, 12000000}), "target follows 75% of the frame period");
-  check(fake.reports == std::vector<int64_t>({5000000, 4000000, 12000000, 3000000}),
-        "only the first frame after more than 250 ms idle gets a boost");
+  check(fake.reports == std::vector<int64_t>({5000000, 4000000, 3000000, 3000000}),
+        "first frame after idle reports its measured duration");
   fake.now = 1999999999;
   hint.report(5000000, 16000000);
   check(fake.scans == 1 && logged("longest 5.0") == 1, "scan immediately and log measured frame times");
+  check(logged("p95 5.0 ms, p99 5.0 ms") == 1, "log swap-to-picture percentiles");
   fake.now++;
   hint.report(5000000, 16000000);
   check(fake.scans == 2 && fake.sets == 0, "refresh at two seconds with no change to the session");
+}
+
+void test_percentiles() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  for (int i = 100; i > 0; --i) {
+    fake.now += 10200000;
+    hint.report(i * 100000, 10000000);
+  }
+  check(logged("p95 9.5 ms, p99 9.9 ms") == 1, "nearest ranks for a descending sample");
 }
 
 void test_cap_after_refusal() {
@@ -277,6 +290,7 @@ void test_frame_threads_prioritized() {
 
 int main() {
   test_frame_policy();
+  test_percentiles();
   test_thread_cap();
   test_cap_after_refusal();
   test_refused_then_smaller();
