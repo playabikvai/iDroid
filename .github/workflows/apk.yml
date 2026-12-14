@@ -31,14 +31,32 @@ jobs:
           BT="$ANDROID_HOME/build-tools/36.0.0"
           [ -f "$BT/aapt2" ] && [ -f "$ANDROID_HOME/platforms/android-36/android.jar" ] || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0" "platforms;android-36"
           "$BT/aapt2" compile --dir app/res -o res.zip
-          "$BT/aapt2" link --rename-manifest-package dev.idroid.panel.perf --debug-mode -o perf.apk -I "$ANDROID_HOME/platforms/android-36/android.jar" --manifest app/AndroidManifest.xml --version-code 515 --version-name 0.8-perf9 res.zip
+          "$BT/aapt2" link --rename-manifest-package dev.idroid.panel.perf --debug-mode -o perf.apk -I "$ANDROID_HOME/platforms/android-36/android.jar" --manifest app/AndroidManifest.xml --version-code 516 --version-name 0.8-perf10-diag res.zip
           unzip -q baseline/*.apk 'assets/*' 'lib/*' classes.dex
           STRIP="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
           "$STRIP" -o lib/arm64-v8a/libreims_vgpu.so build/gpu/dist/lib/libreims_vgpu.so
           "$STRIP" -o lib/arm64-v8a/libreims_vgpu_compile.so build/gpu/dist/bin/reims-vgpu-compile
           zip -qr perf.apk assets lib classes.dex
           "$BT/zipalign" -f 4 perf.apk unsigned.apk
+      - name: Sign with the repository key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          [ -n "$KEYSTORE" ] || { echo "::error::secret ANDROID_KEYSTORE is missing"; exit 1; }
+          echo "$KEYSTORE" | base64 --decode > release.keystore
+          BT="$ANDROID_HOME/build-tools/36.0.0"
+          KS_PASS=${KS_PASS:-android}
+          KEY_PASS=${KEY_PASS:-$KS_PASS}
+          ARGS=(--ks release.keystore --ks-pass "pass:$KS_PASS" --key-pass "pass:$KEY_PASS")
+          [ -z "$KEY_ALIAS" ] || ARGS+=(--ks-key-alias "$KEY_ALIAS")
+          "$BT/apksigner" sign "${ARGS[@]}" --out iDroid-Performance-516-diag-arm64.apk unsigned.apk
+          "$BT/apksigner" verify --print-certs iDroid-Performance-516-diag-arm64.apk | grep -i "SHA-256 digest"
+          rm -f release.keystore
+          sha256sum iDroid-Performance-516-diag-arm64.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: perf9-unsigned
-          path: unsigned.apk
+          name: perf10-diag-signed
+          path: iDroid-Performance-516-diag-arm64.apk
