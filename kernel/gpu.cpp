@@ -17,6 +17,7 @@
 #include <atomic>
 #include <initializer_list>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <new>
 
@@ -281,13 +282,17 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   if (n != static_cast<ssize_t>(sizeof rq + rq.struct_in_size)) return false;
   const bool small_reply = rq.op != gpulink::kHello && rq.struct_out_max <= 256;
   alignas(gpulink::Reply) uint8_t small_buf[sizeof rp + 256];
-  std::vector<uint8_t> large_buf;
+  std::unique_ptr<uint8_t[]> large_buf;
   uint8_t* recv_buf = small_buf;
   size_t recv_cap = sizeof small_buf;
   if (!small_reply) {
-    large_buf.resize(sizeof rp + gpulink::kStructMax);
-    recv_buf = large_buf.data();
-    recv_cap = large_buf.size();
+    // Only Hello has an implicit reply size. recvmsg fills the received prefix,
+    // and MSG_TRUNC and the exact length are checked before any bytes are used.
+    const size_t limit = rq.op == gpulink::kHello ? gpulink::kStructMax
+        : std::min<uint64_t>(rq.struct_out_max, gpulink::kStructMax);
+    recv_cap = sizeof rp + limit;
+    large_buf.reset(new uint8_t[recv_cap]);
+    recv_buf = large_buf.get();
   }
   iovec in = {recv_buf, recv_cap};
   alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))];

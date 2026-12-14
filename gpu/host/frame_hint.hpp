@@ -14,8 +14,8 @@
 // So this process keeps one hint session of its threads, the way a game's renderer does, and
 // reports for each present the window drew how long the frame took from the compositor's swap
 // (ikernel's SwapEnd) to the window's picture of it. The target is three quarters of the
-// refresh period. After an idle gap the first report requests extra headroom, while the log
-// keeps the measured time. A Pixel 11 Pro (PowerVR CXTP-48-1536) dragging its Home Screen
+// refresh period. Report measured durations even on the first frame after idle.
+// A Pixel 11 Pro (PowerVR CXTP-48-1536) dragging its Home Screen
 // at 120 Hz showed 83 to 93 frames a second
 // with no session (--no-frame-hint) and 100 to 109 with one over this process's threads
 // (**measured** 2026-12-11, docs/gpu/powervr.md); one over a single stage's threads did little,
@@ -108,18 +108,13 @@ class FrameHint {
     const int64_t effective_target = (period_ns * 3) / 4;
     if (effective_target != target_ns_ && seams_.update_target(session_, effective_target) == 0)
       target_ns_ = effective_target;
-    int64_t reported_ns = actual_ns;
-    if (last_report_at_ >= 0 && now - last_report_at_ > kIdleGapNs)
-      reported_ns = std::max(actual_ns, effective_target * 2);
-    last_report_at_ = now;
-    seams_.report(session_, reported_ns);
+    seams_.report(session_, actual_ns);
     note(now, actual_ns);
   }
 
  private:
   static constexpr int64_t kSecondNs = 1000000000;
   static constexpr int64_t kThreadRefreshNs = 2 * kSecondNs;
-  static constexpr int64_t kIdleGapNs = 250000000;
   static constexpr size_t kTimes = 256;  // the frames of a second the summary's median is of
   // The most ids a session is ever handed (see the header): a vendor field of 128 bytes.
   static constexpr size_t kMaxSessionThreads = 32;
@@ -252,6 +247,10 @@ class FrameHint {
   // A refused setThreads leaves the previous session in place.
   bool try_threads(const std::vector<int32_t>& want, size_t count) {
     if (session_) {
+      // A worker outside the capped session may have started or exited.
+      // Avoid a binder call when the selected thread set is unchanged.
+      if (count == tids_.size() && std::is_permutation(tids_.begin(), tids_.end(), want.begin()))
+        return true;
       if (seams_.set_threads(session_, want.data(), count) != 0) return false;
     } else {
       session_ = seams_.create(manager_, want.data(), count, target_ns_ ? target_ns_ : kSecondNs / 60);
@@ -310,9 +309,10 @@ class FrameHint {
     if (now - since_ < kSecondNs) return;
     std::sort(times_.begin(), times_.end());
     say_("the frame hint: %zu frames in %.2f s took %.1f ms from swap to picture at the median (longest %.1f) "
-         "against %.2f ms; %zu threads",
+         "against %.2f ms; %zu threads; p95 %.1f ms, p99 %.1f ms",
          times_.size(), (now - since_) / 1e9, times_[times_.size() / 2] / 1e6, times_.back() / 1e6,
-         target_ns_ / 1e6, tids_.size());
+         target_ns_ / 1e6, tids_.size(), times_[(95 * times_.size() - 1) / 100] / 1e6,
+         times_[(99 * times_.size() - 1) / 100] / 1e6);
     times_.clear();
     since_ = now;
   }
@@ -326,7 +326,6 @@ class FrameHint {
   std::vector<int32_t> tids_;  // the session's, sorted
   std::vector<int32_t> all_;   // this process's, as last read
   int64_t threads_at_ = -1;     // when they were last read
-  int64_t last_report_at_ = -1;
   int64_t target_ns_ = 0;
   int64_t since_ = 0;
   std::vector<int64_t> times_;

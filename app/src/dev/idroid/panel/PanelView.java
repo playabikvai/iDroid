@@ -111,6 +111,7 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
      * A watch seen from an angle (WatchCase turns it): the picture is drawn through this, and a
      * touch comes back through its inverse. Guarded by lock; `posed` false: seen from the front.
      */
+    private final android.graphics.Matrix touchBack = new android.graphics.Matrix();  // UI thread snapshot
     private final android.graphics.Matrix pose = new android.graphics.Matrix(), poseBack = new android.graphics.Matrix();
     private boolean posed, away;  // away: its back is to the eye, and nothing of it shows
     private static final int MAX_FINGERS = 5;
@@ -1260,7 +1261,12 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         }
         fingerX[finger] = Math.max(0f, Math.min(1f, x));
         fingerY[finger] = Math.max(0f, Math.min(1f, y));
-        link.touch(nanos, finger, phase, fingerX[finger], fingerY[finger], relativeTouch);
+        android.os.Trace.beginSection("iDroid touch enqueue");
+        try {
+            link.touch(nanos, finger, phase, fingerX[finger], fingerY[finger], relativeTouch);
+        } finally {
+            android.os.Trace.endSection();
+        }
     }
 
     // ---- Android's back ----
@@ -1548,7 +1554,10 @@ final class PanelView extends SurfaceView implements SurfaceHolder.Callback, Pan
         if (canPose()) {  // the GPU's layer lies flat, whatever the pose was when it came
             synchronized (lock) {
                 if (away) return true;
-                if (posed) back = new android.graphics.Matrix(poseBack);
+                if (posed) {
+                    touchBack.set(poseBack);
+                    back = touchBack;
+                }
             }
         }
         if (back == null) return touch(e);

@@ -4,11 +4,11 @@ package dev.idroid.panel;
 
 import java.io.DataInputStream;
 import java.io.IOException;
-import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 
 /**
@@ -56,8 +56,11 @@ final class PanelLink {
     private final Listener listener;
     private final android.content.Context context;
     private MotionSensors sensors;
-    private final LinkedBlockingQueue<byte[]> outgoing = new LinkedBlockingQueue<>();
-    private static final byte[] STOP = new byte[0];
+    private final LinkedBlockingQueue<ByteBuffer> outgoing = new LinkedBlockingQueue<>();
+    // A timestamp and its event travel in one write. Only the writer returns a
+    // packet to the cache, after the socket has finished reading its bytes.
+    private final ArrayBlockingQueue<ByteBuffer> spare = new ArrayBlockingQueue<>(16);
+    private static final ByteBuffer STOP = ByteBuffer.allocate(0);
     private volatile boolean running = true;
     private boolean started;
     private int port = PORT;
@@ -118,14 +121,12 @@ final class PanelLink {
             firstTouch = false;
             sensors.refreshOrientation();
         }
-        time(nanos);
-        send(packet(trackpad ? TRACKPAD : TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
+        send(timed(nanos, trackpad ? TRACKPAD : TOUCH).putInt(finger).putInt(phase).putFloat(x).putFloat(y));
     }
 
     /** Pointer movement (relative pixels, or normalized 0..1 with POINTER_ABSOLUTE) and button mask. */
     synchronized void pointer(long nanos, int buttons, int flags, float x, float y) {
-        time(nanos);
-        send(packet(POINTER).putInt(buttons).putInt(flags).putFloat(x).putFloat(y));
+        send(timed(nanos, POINTER).putInt(buttons).putInt(flags).putFloat(x).putFloat(y));
     }
 
     /** A motion sensor's sample (MotionSensors), taken at `nanos` of the monotonic clock. */
@@ -133,24 +134,24 @@ final class PanelLink {
         // Drop frequent samples when the writer falls behind touches. Keep orientation
         // events since the next one may not arrive until the phone turns.
         if (sensor != MotionSensors.ORIENTATION && outgoing.size() > 8) return;
-        time(nanos);
-        send(packet(SENSOR).putInt(sensor).putFloat(x).putFloat(y).putFloat(z));
+        send(timed(nanos, SENSOR).putInt(sensor).putFloat(x).putFloat(y).putFloat(z));
     }
 
     /** Device motion: attitude x, y, z, w, rotation rate, user acceleration (hostlink.h). */
     synchronized void deviceMotion(long nanos, float[] m) {
         if (outgoing.size() > 8) return;
-        time(nanos);
-        ByteBuffer b = ByteBuffer.allocate(48).order(ByteOrder.LITTLE_ENDIAN).putInt(DEVICE_MOTION);
+        ByteBuffer b = timed(nanos, DEVICE_MOTION);
         for (float v : m) b.putFloat(v);
         send(b.putInt(0));
     }
 
-    private void time(long nanos) {
+    private ByteBuffer timed(long nanos, int magic) {
+        ByteBuffer b = acquire();
         if (nanos != touchTime) {
             touchTime = nanos;
-            send(packet(TIME).putLong(nanos).putLong(0));
+            b.putInt(TIME).putLong(nanos).putLong(0);
         }
+        return b.putInt(magic);
     }
 
     void key(int usage, boolean down) {
@@ -183,12 +184,22 @@ final class PanelLink {
         send(packet(WHEEL).putFloat(dy).putFloat(dx).putInt(0).putInt(0));
     }
 
-    private static ByteBuffer packet(int magic) {
-        return ByteBuffer.allocate(20).order(ByteOrder.LITTLE_ENDIAN).putInt(magic);
+    private static final int MAX_PACKET = 20 + 48;
+
+    private ByteBuffer acquire() {
+        ByteBuffer b = spare.poll();
+        if (b == null) return ByteBuffer.allocate(MAX_PACKET).order(ByteOrder.LITTLE_ENDIAN);
+        b.clear();
+        return b;
+    }
+
+    private ByteBuffer packet(int magic) {
+        return acquire().putInt(magic);
     }
 
     private void send(ByteBuffer packet) {
-        if (socket != null) outgoing.offer(packet.array());
+        if (socket != null) outgoing.offer(packet);
+        else spare.offer(packet);
     }
 
     private void readLoop() {
@@ -249,18 +260,36 @@ final class PanelLink {
     }
 
     private void writeLoop() {
+        // Combine only packets already waiting. Never wait for a batch or reorder timestamps.
+        byte[] batch = new byte[8 * MAX_PACKET];
         while (true) {
             try {
-                byte[] packet = outgoing.take();
+                ByteBuffer packet = outgoing.take();
                 if (packet == STOP) return;
-                Socket s = socket;
-                if (s == null) {
-                    if (!running) return;
-                    continue;
+                try {
+                    Socket s = socket;
+                    if (s == null) continue;
+                    if (outgoing.isEmpty()) {
+                        s.getOutputStream().write(packet.array(), 0, packet.position());
+                        continue;
+                    }
+                    int used = packet.position();
+                    System.arraycopy(packet.array(), 0, batch, 0, used);
+                    synchronized (this) {  // never drain a new connection into the old socket
+                        if (s != socket) continue;
+                        while (used <= batch.length - MAX_PACKET) {
+                            ByteBuffer next = outgoing.poll();
+                            if (next == null) break;
+                            if (next == STOP) { outgoing.offer(STOP); break; }
+                            System.arraycopy(next.array(), 0, batch, used, next.position());
+                            used += next.position();
+                            spare.offer(next);
+                        }
+                    }
+                    s.getOutputStream().write(batch, 0, used);
+                } finally {
+                    spare.offer(packet);
                 }
-                OutputStream out = s.getOutputStream();
-                out.write(packet);
-                out.flush();
             } catch (InterruptedException e) {
                 return;
             } catch (IOException e) {

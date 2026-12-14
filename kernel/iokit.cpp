@@ -1473,7 +1473,34 @@ void frames_note(uint64_t taken_ms, uint64_t queued_ms) {
   since = now, shown = queued = waited = longest = 0;
 }
 
+// Single writer, one bounded line per batch. queued_ns also identifies the
+// request in gpu-host. Event wait includes scheduling and IPC, not pure GPU time.
+struct SwapTrace {
+  char line[3072]{};
+  size_t used = 0;
+  uint64_t start = 0;
+
+  void flush() {
+    if (used) logf("swap-us queued_ns:id:queue:event:present:copied %s", line);
+    used = 0;
+    start = 0;
+  }
+
+  void add(const Swap& swap, uint64_t taken, uint64_t ready, uint64_t done, bool copied) {
+    if (!start) start = taken;
+    const int n = snprintf(line + used, sizeof line - used, "%llu:%u:%llu:%llu:%llu:%d ",
+                           (unsigned long long)swap.queued_ns, swap.id,
+                           (unsigned long long)((taken - swap.queued_ns) / 1000),
+                           (unsigned long long)((ready - taken) / 1000),
+                           (unsigned long long)((done - ready) / 1000), int(copied));
+    if (n > 0 && static_cast<size_t>(n) < sizeof line - used) used += n;
+    if (sizeof line - used < 128 || done - start >= 1000000000ull) flush();
+  }
+};
+
 void* show_swaps(void*) {
+  SwapTrace trace;
+  const bool tracing = log_on(Log::kFrames);
   std::vector<SwapEvent> shown;  // the signals of the swap on the glass
   bool settle = false;
   for (;;) {
@@ -1489,6 +1516,7 @@ void* show_swaps(void*) {
           // of the panel link that takes those: a tool's screenshot.)
           settle = false;
           hold.unlock();
+          trace.flush();
           hostlink::changed(g_front_on_host.load());
           hold.lock();
         }
@@ -1501,16 +1529,17 @@ void* show_swaps(void*) {
       if (g_front_on_host.exchange(false)) gpu::present_surface(0);
       continue;
     }
-    const bool trace_frames = log_on(Log::kFrames);
-    const uint64_t taken_ms = trace_frames ? frames_now_ms() : 0;
+    const uint64_t taken_ns = tracing ? frames_now_ns() : 0;
     for (const SwapEvent& e : swap.waits)
       if (!gpu::event_wait(e.name, e.value, kSwapWaitMs))
         ILOG(kMissing, "framebuffer: swap %u is shown before its event %llu reached %llu", swap.id,
              (unsigned long long)e.name, (unsigned long long)e.value);
+    const uint64_t ready_ns = tracing ? frames_now_ns() : 0;
     bool copied = false;
     if (swap.surface) present(swap.id, swap.surface, true, &copied, swap.queued_ns);
+    const uint64_t done_ns = tracing ? frames_now_ns() : 0;
     if (swap.held) iosurface::unhold(swap.surface);
-    if (trace_frames) frames_note(taken_ms, swap.queued_ns / 1000000);
+    if (tracing) frames_note(taken_ns / 1000000, swap.queued_ns / 1000000);
     // The surfaces of the swap before are off the glass.
     for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
     shown = std::move(swap.signals);
@@ -1524,6 +1553,7 @@ void* show_swaps(void*) {
       for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
       shown.clear();
     }
+    if (tracing && swap.surface) trace.add(swap, taken_ns, ready_ns, done_ns, copied);
     settle = true;
   }
   return nullptr;
@@ -1576,8 +1606,10 @@ void swap_end(Swap swap) {
     swap.held = iosurface::hold(swap.surface, &lay, &base);
   }
   swap.queued_ns = frames_now_ns();
+  const bool wake = g_swaps.empty();  // one worker drains all pending swaps
   g_swaps.push_back(std::move(swap));
-  g_swaps_changed.notify_all();
+  hold.unlock();
+  if (wake) g_swaps_changed.notify_one();
 }
 
 }  // namespace

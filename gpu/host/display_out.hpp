@@ -66,10 +66,12 @@ class DisplayOut {
     return link_ >= 0 && showing_ && !retired_;
   }
 
-  // A second's count, for the log: frames sent, and since the start.
-  void note_presented() {
+  // Count this present and sample the layer request under the same lock.
+  // Zero means the app has not supplied a period.
+  uint32_t note_presented() {
     std::lock_guard<std::mutex> hold(lock_);
     ++presented_;
+    return requested_period_ns_;
   }
 
  private:
@@ -373,6 +375,7 @@ class DisplayOut {
           // Losing the layer does not release submitted images. The app can still acknowledge them.
           release_fences_ = compatible && p.b != 0;
           showing_ = showing;
+          requested_period_ns_ = showing && p.d >= 1000000 && p.d <= 100000000 ? p.d : 0;
         }
         if (fence >= 0) close(fence);
       }
@@ -385,6 +388,7 @@ class DisplayOut {
         if (showing_) say_("the display: the app is gone");
         link_ = -1;
         showing_ = false;
+        requested_period_ns_ = 0;
         release_fences_ = false;
         sent_.clear();
         drop = take_fallback_buffers_locked(nullptr);
@@ -429,6 +433,7 @@ class DisplayOut {
   std::condition_variable image_released_;
   int link_ = -1;
   bool showing_ = false;
+  uint32_t requested_period_ns_ = 0;
   bool release_fences_ = false;
   bool retired_ = false;
   std::set<uint64_t> sent_;          // the buffers this link's app knows

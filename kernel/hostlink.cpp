@@ -87,32 +87,40 @@ bool write_all(int fd, const void* p, size_t n) {
   return true;
 }
 
-bool read_all(int fd, void* p, size_t n) {
-  uint8_t* b = static_cast<uint8_t*>(p);
-  while (n) {
-    ssize_t r = recv(fd, b, n, 0);
-    if (r < 0 && errno == EINTR) continue;
-    if (r <= 0) return false;
-    b += r;
-    n -= static_cast<size_t>(r);
+// PanelLink may send multiple timestamped samples in a single stream write.
+// Consume available bytes without waiting for another sample or dropping history.
+struct InputReader {
+  uint8_t bytes[8 * 48];
+  size_t pos = 0, end = 0;
+
+  bool read(int fd, uint8_t* dst, size_t n) {
+    while (n) {
+      if (pos == end) {
+        ssize_t r;
+        do r = recv(fd, bytes, sizeof bytes, 0);
+        while (r < 0 && errno == EINTR);
+        if (r <= 0) return false;
+        pos = 0;
+        end = static_cast<size_t>(r);
+      }
+      const size_t take = n < end - pos ? n : end - pos;
+      memcpy(dst, bytes + pos, take);
+      dst += take;
+      pos += take;
+      n -= take;
+    }
+    return true;
   }
-  return true;
-}
+};
 
 // Reads the client's input until it closes the connection.
 void* touch_main(void* arg) {
   PanelClient* client = static_cast<PanelClient*>(arg);
   const int fd = client->fd;
   uint8_t pkt[20];
-  size_t have = 0;
-  uint64_t at = 0;  // when the client's touches happened, as it last said
-  while (true) {
-    ssize_t r = recv(fd, pkt + have, sizeof pkt - have, 0);
-    if (r < 0 && errno == EINTR) continue;
-    if (r <= 0) break;
-    have += static_cast<size_t>(r);
-    if (have < sizeof pkt) continue;
-    have = 0;
+  InputReader reader;
+  uint64_t at = 0;
+  while (reader.read(fd, pkt, sizeof pkt)) {
     uint32_t magic, w[4];
     memcpy(&magic, pkt, 4);
     memcpy(w, pkt + 4, 16);
@@ -144,7 +152,7 @@ void* touch_main(void* arg) {
       in.time_ns = at;
     } else if (magic == kDeviceMotionMagic) {
       uint8_t rest[28];
-      if (!read_all(fd, rest, sizeof rest)) break;
+      if (!reader.read(fd, rest, sizeof rest)) break;
       in.kind = Input::kDeviceMotion;
       memcpy(in.motion, w, 16);
       memcpy(in.motion + 4, rest, 24);
