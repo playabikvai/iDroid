@@ -2,43 +2,22 @@
 name: APK
 on: workflow_dispatch
 permissions:
-  contents: read
+  contents: write
+  actions: read
 jobs:
-  performance:
+  transfer:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
-      - uses: actions/checkout@v6
-        with:
-          ref: bfa9affac2d50bbab05757f170d3438e25099210
-          path: baseline
-      - name: Verify V8 unchanged components
+      - name: Transfer hash-verified build archive for offline signing
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          echo '6e7abae7e89eb9f6582ac9f075fcc2463cc07602a6fecf8029a3b0a2864965b8  baseline/iDroid-Performance-513-arm64.apk' | sha256sum -c -
-      - name: Prepare GPU sources
-        run: |
-          NDK="$ANDROID_HOME/ndk/29.0.14206865"
-          [ -d "$NDK" ] || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865"
-          echo "ANDROID_NDK=$NDK" >> "$GITHUB_ENV"
-          scripts/gpu-sources.sh reims-vgpu metal2vulkan
-          cd work/src/reims-vgpu
-          rustup toolchain install
-          rustup target add aarch64-linux-android
-      - name: Compile V9 Vulkan runtime
-        run: scripts/build-gpu.sh lib
-      - name: Assemble Performance APK for offline signing
-        run: |
-          BT="$ANDROID_HOME/build-tools/36.0.0"
-          [ -f "$BT/aapt2" ] && [ -f "$ANDROID_HOME/platforms/android-36/android.jar" ] || "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "build-tools;36.0.0" "platforms;android-36"
-          "$BT/aapt2" compile --dir app/res -o res.zip
-          "$BT/aapt2" link --rename-manifest-package dev.idroid.panel.perf --debug-mode -o perf.apk -I "$ANDROID_HOME/platforms/android-36/android.jar" --manifest app/AndroidManifest.xml --version-code 515 --version-name 0.8-perf9 res.zip
-          unzip -q baseline/*.apk 'assets/*' 'lib/*' classes.dex
-          STRIP="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip"
-          "$STRIP" -o lib/arm64-v8a/libreims_vgpu.so build/gpu/dist/lib/libreims_vgpu.so
-          "$STRIP" -o lib/arm64-v8a/libreims_vgpu_compile.so build/gpu/dist/bin/reims-vgpu-compile
-          zip -qr perf.apk assets lib classes.dex
-          "$BT/zipalign" -f 4 perf.apk unsigned.apk
-      - uses: actions/upload-artifact@v4
-        with:
-          name: perf9-unsigned
-          path: unsigned.apk
+          gh api repos/playabikvai/iDroid/actions/artifacts/16744670577/zip > perf9-build.zip
+          echo '8e9d37f5f616439ba55b45c55e4d24c37221cf65f0cb324811463a9dcf066bd0  perf9-build.zip' | sha256sum -c -
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          blob=$(git hash-object -w perf9-build.zip)
+          tree=$(printf '100644 blob %s\tperf9-build.zip\n' "$blob" | git mktree)
+          commit=$(git commit-tree "$tree" -m 'Transport unsigned perf9 archive for offline signing' -m 'Signed-off-by: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>')
+          git push origin "$commit:refs/heads/build/perf9-unsigned-archive"
