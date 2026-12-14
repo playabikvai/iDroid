@@ -16,7 +16,7 @@ recorded or run differently, and unsampled command buffers pay nothing.
  3 files changed, 38 insertions(+), 2 deletions(-)
 
 diff --git a/crates/metal2vulkan-runtime/src/encoder.rs b/crates/metal2vulkan-runtime/src/encoder.rs
-index 718c45ec1..2b4af0237 100644
+index 718c45ec195cd7b8466e43915c534dcb6bd746e8..2b4af0237f8832d5acc7e66e459cd8fcebe73dc8 100644
 --- a/crates/metal2vulkan-runtime/src/encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/encoder.rs
 @@ -1710,6 +1710,9 @@ impl ComputeCommandEncoder {
@@ -50,7 +50,7 @@ index 718c45ec1..2b4af0237 100644
              (None, Grid::Direct(_)) => return Ok(()),
          };
 diff --git a/crates/metal2vulkan-runtime/src/pass_trace.rs b/crates/metal2vulkan-runtime/src/pass_trace.rs
-index cffd2b78e..709df5868 100644
+index cffd2b78ef97304cb3dba4487ebd500a31b6162a..709df5868c702e4244ef905f7130bd56ab921412 100644
 --- a/crates/metal2vulkan-runtime/src/pass_trace.rs
 +++ b/crates/metal2vulkan-runtime/src/pass_trace.rs
 @@ -133,6 +133,15 @@ impl Trace {
@@ -70,7 +70,7 @@ index cffd2b78e..709df5868 100644
      pub(crate) fn discard(&mut self, mask: u32) {
          if self.open && mask != 0 {
 diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
-index e8ee65b7f..c6c340488 100644
+index e8ee65b7f177e1fe6379554426aeee91d925415d..c6c340488ff63d5d23aaf6285234a712a0d10d39 100644
 --- a/crates/metal2vulkan-runtime/src/pipeline.rs
 +++ b/crates/metal2vulkan-runtime/src/pipeline.rs
 @@ -527,6 +527,25 @@ pub(crate) struct Kernel {
