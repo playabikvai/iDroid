@@ -154,6 +154,13 @@ final class Kernel {
         }
         cmd.addAll(extra);
         boolean requestsGpu = BootStats.requestsGpu(cmd);
+        if (device == Device.PHONE) {
+            int hz = cmd.lastIndexOf("--refresh");
+            String mode = display != null ? display.spec() : cmd.contains("--panel") ? "custom" : "1170x2532@3";
+            c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE).edit()
+                    .putString("boot-display", mode + " requested Hz "
+                            + (hz >= 0 && hz + 1 < cmd.size() ? cmd.get(hz + 1) : "default")).apply();
+        }
         if (device.ios()) Locales.apply(c, new File(home, "root"));  // Android's languages, region, clock format
         java.util.List<String> program = lines(new File(home, "ikernel.run"));
         if (program.isEmpty()) cmd.add("/sbin/launchd"); else cmd.addAll(program);

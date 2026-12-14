@@ -1224,6 +1224,14 @@ public final class SettingsActivity extends Activity {
         s.append("- ROM: ").append(Build.DISPLAY).append('\n');
         s.append("- Kernel: ").append(Setup.kernelRelease()).append('\n');
         s.append("- Memory: ").append(Setup.bytes(Setup.totalMemory(c))).append('\n');
+        s.append("- Last phone boot request: ").append(c.getSharedPreferences(PhoneDisplay.PREFS,
+                android.content.Context.MODE_PRIVATE).getString("boot-display", "unknown")).append('\n');
+        android.os.PowerManager pm = c.getSystemService(android.os.PowerManager.class);
+        if (pm != null && Build.VERSION.SDK_INT >= 29)
+            s.append("- Thermal status at export: ").append(pm.getCurrentThermalStatus()).append('\n');
+        android.hardware.display.DisplayManager dm = c.getSystemService(android.hardware.display.DisplayManager.class);
+        android.view.Display panel = dm == null ? null : dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+        if (panel != null) s.append("- Android refresh at export: ").append(panel.getRefreshRate()).append(" Hz\n");
         Setup.CpuCheck cpu = Setup.checkCpu();
         String missing = cpu.missingRequired;
         s.append("- CPU: ").append(missing == null ? "ok" : missing.isEmpty() ? "not arm64" : "missing " + missing)

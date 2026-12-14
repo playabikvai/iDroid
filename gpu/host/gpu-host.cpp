@@ -2084,6 +2084,7 @@ class Host {
           auto it = surfaces_.find(static_cast<uint32_t>(pair[1]));
           if (it == surfaces_.end() || it->second.offset != pair[0]) continue;
           it->second.written = true;
+          if (it->second.writes.empty()) writing_surfaces_.push_back(it->first);
           it->second.writes.emplace_back(words[0], words[1]);
         }
         return kIOReturnSuccess;
@@ -2091,10 +2092,19 @@ class Host {
       case kRgfxAccelMethodSurfaceRetire: {
         if (n_in != 2) return kIOReturnBadArgument;
         std::lock_guard<std::mutex> hold(surface_lock_);
-        for (auto& [id, b] : surfaces_)
-          b.writes.erase(std::remove_if(b.writes.begin(), b.writes.end(),
-                                        [&](const auto& w) { return w.first == in[0] && w.second <= in[1]; }),
-                         b.writes.end());
+        // The cache may contain hundreds of idle surfaces. Only visit live
+        // writes and keep the original queue and sequence retirement rule.
+        auto idle = [&](uint32_t id) {
+          auto it = surfaces_.find(id);
+          if (it == surfaces_.end()) return true;
+          auto& writes = it->second.writes;
+          writes.erase(std::remove_if(writes.begin(), writes.end(), [&](const auto& w) {
+            return w.first == in[0] && w.second <= in[1];
+          }), writes.end());
+          return writes.empty();
+        };
+        writing_surfaces_.erase(std::remove_if(writing_surfaces_.begin(), writing_surfaces_.end(), idle),
+                                writing_surfaces_.end());
         surface_changed_.notify_all();
         return kIOReturnSuccess;
       }
@@ -2726,13 +2736,18 @@ class Host {
         if ((w.first >> RGFX_CONTEXT_OBJ_ID_SHIFT) != context) writes.push_back(w);
     }
     if (writes.empty()) return;
+    const uint64_t started = record_now_ns();
     std::unique_lock<std::mutex> queues(lock_);
     const bool ready = queues_changed_.wait_for(queues, std::chrono::milliseconds(500), [&] {
       return std::none_of(writes.begin(), writes.end(), [&](const auto& w) {
         return still_runs(w.first, w.second);
       });
     });
-    if (!ready) VERBOSE("surface %u: a read view still has pending writes after 500 ms", surface);
+    queues.unlock();
+    const uint64_t elapsed = record_now_ns() - started;
+    if (!ready || elapsed >= 50000000ull)
+      say("surface wait id=%u start_ns=%llu elapsed_us=%llu ready=%d", surface,
+          (unsigned long long)started, (unsigned long long)(elapsed / 1000), int(ready));
   }
 
   // The kext's selector 0x109, in place: the block of the surface in[4], whose pages are the
@@ -2834,6 +2849,7 @@ class Host {
         hold.lock();
       }
       // (One not answered may be the device's yet: its block is not given out again.)
+      forget_writes(surface);
       surfaces_.erase(surface);
       surface_changed_.notify_all();
       return r == kIOReturnSuccess ? kIOReturnUnsupported : r;
@@ -2904,6 +2920,7 @@ class Host {
       say("surface %u: the release of its block at %#llx was answered %u; it stays held", surface,
           (unsigned long long)offset, status_of(reply));
     }
+    forget_writes(surface);
     surfaces_.erase(surface);
     surface_changed_.notify_all();
     return kIOReturnSuccess;
@@ -3001,11 +3018,13 @@ class Host {
       if (result == kIOReturnSuccess) {
         if (written) ++surface_downloads_;
         // The writes waited for are done with.
+        const bool had_writes = !now.writes.empty();
         now.writes.erase(std::remove_if(now.writes.begin(), now.writes.end(),
                                         [&](const auto& w) {
                                           return std::find(writes.begin(), writes.end(), w) != writes.end();
                                         }),
                          now.writes.end());
+        if (had_writes && now.writes.empty()) forget_writes(surface);
         if (!read_only) store64(region_ + now.offset + kSurfaceGenAt, ++now.cpu_gen);
       } else if (written) {
         now.written = true;
@@ -3159,7 +3178,12 @@ class Host {
         }
         return kIOReturnSuccess;
       }
-      if (std::chrono::steady_clock::now() >= deadline) return kIOReturnTimeout;
+      if (std::chrono::steady_clock::now() >= deadline) {
+        hold.unlock();
+        say("display timeout start_ns=%llu target=%llu reached=%llu",
+            (unsigned long long)begin, (unsigned long long)value, (unsigned long long)*now);
+        return kIOReturnTimeout;
+      }
       events_changed_.wait_until(hold, std::min(deadline, next_check));
       if (std::chrono::steady_clock::now() >= next_check) {
         hold.unlock();
@@ -3439,6 +3463,14 @@ class Host {
   bool surfaces_in_place_ = false;
   std::mutex surface_lock_;  // all below; before lock_, and held over no wait for the device
   std::condition_variable surface_changed_;
+  // Under surface_lock_. IDs only, never a reference across block release.
+  std::vector<uint32_t> writing_surfaces_;
+  void forget_writes(uint32_t id) {
+    auto it = std::find(writing_surfaces_.begin(), writing_surfaces_.end(), id);
+    if (it == writing_surfaces_.end()) return;
+    *it = writing_surfaces_.back();
+    writing_surfaces_.pop_back();
+  }
   std::map<uint32_t, SurfaceBlock> surfaces_;  // by IOSurfaceID
   uint64_t surface_serials_ = 0;
   uint64_t surface_locks_ = 0, surface_downloads_ = 0;
