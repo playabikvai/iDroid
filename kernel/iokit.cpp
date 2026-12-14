@@ -1500,7 +1500,7 @@ struct SwapTrace {
 
 void* show_swaps(void*) {
   SwapTrace trace;
-  const bool tracing = log_on(Log::kFrames);
+  constexpr bool tracing = true;  // Performance APK only
   std::vector<SwapEvent> shown;  // the signals of the swap on the glass
   bool settle = false;
   for (;;) {
@@ -1539,7 +1539,7 @@ void* show_swaps(void*) {
     if (swap.surface) present(swap.id, swap.surface, true, &copied, swap.queued_ns);
     const uint64_t done_ns = tracing ? frames_now_ns() : 0;
     if (swap.held) iosurface::unhold(swap.surface);
-    if (tracing) frames_note(taken_ns / 1000000, swap.queued_ns / 1000000);
+    if (log_on(Log::kFrames)) frames_note(taken_ns / 1000000, swap.queued_ns / 1000000);
     // The surfaces of the swap before are off the glass.
     for (const SwapEvent& e : shown) gpu::event_signal(e.name, e.value);
     shown = std::move(swap.signals);

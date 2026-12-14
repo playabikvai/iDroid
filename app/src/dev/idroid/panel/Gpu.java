@@ -29,7 +29,7 @@ import java.util.List;
 final class Gpu {
     private static final String TAG = "iDroid";
     /** The host's socket, in the abstract namespace: this app's processes alone may connect. */
-    private static final String SOCKET = "@dev.idroid.panel.gpu";
+    private static final String SOCKET = "@dev.idroid.panel.perf.gpu";
     /** The Metal bundle: the phone's, the watch's, and macOS's (Contents/MacOS layout). */
     private static final String BUNDLE = "assets/gpu/reims-graphics.bundle/";
     private static final String WATCH_BUNDLE = "assets/gpu-watch/reims-graphics.bundle/";
@@ -136,6 +136,8 @@ final class Gpu {
                 cmd.add(host.getPath());
                 cmd.addAll(driver(c, drv));
                 List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
+                if (flags.isEmpty() && device == Device.PHONE)
+                    Collections.addAll(cmd, "--env", "M2V_TRACE_PASSES=256");
                 cmd.addAll(flags);
                 // The pictures are the guest's panel (--mode): the app lays the panel out by
                 // them, and the identity says what the guest was told to draw. A watch's stay the

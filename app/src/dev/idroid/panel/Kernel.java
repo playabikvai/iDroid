@@ -94,6 +94,11 @@ final class Kernel {
         String macPanelSpec = null;
         if (device == Device.PHONE) {
             android.content.SharedPreferences prefs = c.getSharedPreferences(PhoneDisplay.PREFS, Context.MODE_PRIVATE);
+            // Performance profile on first V8 phone boot only. Keep later user choices.
+            if (!prefs.getBoolean("perf8-init", false)) {
+                Gpu.RefreshMode.HZ60.save(c);
+                prefs.edit().putInt(PhoneDisplay.SCALE, 3).putBoolean("perf8-init", true).apply();
+            }
             int quality = prefs.getInt(PhoneDisplay.SCALE, 3);
             // 只在启动时读取一次，保证内核与 GPU 使用同一个分辨率。
             PowerManager power = quality == PhoneDisplay.AUTO ? c.getSystemService(PowerManager.class) : null;
