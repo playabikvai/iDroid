@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# What metal2vulkan makes of a library's kernels for a device profile, kernel by kernel: the
+# translator's facts and strategies and the SPIR-V's instruction counts (src/main.rs). A
+# development probe run by the APK workflow's `probe` job on Core Animation's library, which it
+# reads from the firmware on the runner and keeps nothing of.
+[package]
+name = "ca-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-or-later"
+
+[dependencies]
+metal2vulkan = { path = "../../../work/src/metal2vulkan/crates/metal2vulkan" }
+
+[workspace]

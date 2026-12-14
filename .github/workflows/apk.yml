@@ -1,10 +1,73 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 name: APK
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      apk:
+        description: Build and sign the Performance APK
+        type: boolean
+        default: true
+      probe:
+        description: Probe Core Animation's kernels as metal2vulkan compiles them (gpu/tests/ca-probe)
+        type: boolean
+        default: false
 permissions:
   contents: read
+env:
+  IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
 jobs:
+  # What metal2vulkan makes of Core Animation's compute kernels for a Mali-G610-like profile
+  # (gpu/tests/ca-probe): names, facts and instruction counts in the log. The library is read
+  # from the firmware on the runner, as the Test workflow's guest job reads its root, and
+  # nothing of the firmware is kept: no artifact, no cache.
+  probe:
+    if: inputs.probe
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tools/fwprep/go.mod
+          cache-dependency-path: tools/fwprep/go.sum
+      - name: Core Animation's library from the firmware
+        run: |
+          df -h .
+          scripts/build-fwprep.sh host
+          mkdir -p fw
+          time curl -fsSL --retry 5 --retry-all-errors -C - -o fw/fw.ipsw "$IPSW_URL"
+          python3 - <<'PY'
+          import shutil, zipfile
+          z = zipfile.ZipFile("fw/fw.ipsw")
+          members = [i for i in z.infolist() if i.filename.endswith(".aea")]
+          for i in sorted(members, key=lambda i: i.file_size):
+              print(i.filename, i.file_size)
+          big = max(members, key=lambda i: i.file_size)
+          with z.open(big) as src, open("fw/system.aea", "wb") as dst:
+              shutil.copyfileobj(src, dst, 64 << 20)
+          PY
+          rm -f fw/fw.ipsw
+          build/host/fwprep ls fw/system.aea /System/Library/Frameworks/QuartzCore.framework
+          build/host/fwprep extract fw/system.aea fw/QuartzCore.framework /System/Library/Frameworks/QuartzCore.framework > /dev/null
+          rm -f fw/system.aea
+          find fw/QuartzCore.framework -name '*.metallib' -exec ls -l {} +
+      - name: Toolchain and sources
+        run: |
+          scripts/gpu-sources.sh metal2vulkan
+          command -v rustup || { curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal; echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"; }
+          export PATH=$HOME/.cargo/bin:$PATH
+          (cd work/src/metal2vulkan && rustup toolchain install)
+      - name: Probe
+        run: |
+          export PATH=$HOME/.cargo/bin:$PATH
+          TC=$(sed -n 's/^channel = "\(.*\)"/\1/p' work/src/metal2vulkan/rust-toolchain.toml)
+          python3 gpu/tests/ca-probe/mali-profile.py work/src/metal2vulkan/crates/metal2vulkan-validation/profiles/runtime-floor.json mali.json
+          LIB=$(find fw/QuartzCore.framework -name default.metallib | head -1)
+          (cd gpu/tests/ca-probe && RUSTUP_TOOLCHAIN=$TC cargo build --release)
+          gpu/tests/ca-probe/target/release/ca-probe "$LIB" mali.json
+          rm -rf fw
   performance:
+    if: inputs.apk
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
