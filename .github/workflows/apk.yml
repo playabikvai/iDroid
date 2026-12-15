@@ -11,6 +11,10 @@ on:
         description: Probe Core Animation's kernels as metal2vulkan compiles them (gpu/tests/ca-probe)
         type: boolean
         default: false
+      release:
+        description: The id of a release to attach the signed APK to (empty for none)
+        type: string
+        default: ""
 permissions:
   contents: read
 env:
@@ -96,11 +100,11 @@ jobs:
           JAR="$ANDROID_HOME/platforms/android-36/android.jar"
           "$BT/aapt2" compile --dir app/res -o res.zip
           mkdir -p gen
-          "$BT/aapt2" link --rename-manifest-package dev.idroid.panel.perf --debug-mode -o perf.apk -I "$JAR" --manifest app/AndroidManifest.xml --java gen --version-code 517 --version-name 0.8-perf11 res.zip
+          "$BT/aapt2" link --rename-manifest-package dev.idroid.panel.perf --debug-mode -o perf.apk -I "$JAR" --manifest app/AndroidManifest.xml --java gen --version-code 518 --version-name 0.8-perf12 res.zip
           unzip -q baseline/*.apk 'assets/*' 'lib/*' classes.dex
           mv classes.dex baseline.dex
           # The app's code as scripts/build-apk.sh compiles it. app/ is the source of the baseline's
-          # (9554a14 with perf8-variant.patch); perf11 adds Core Animation's variable blur
+          # (9554a14 with perf8-variant.patch); perf11 (kept in perf12) adds Core Animation's variable blur
           # switches to Gpu.options. The same sources without them are compiled too, to say
           # whether this compile reproduces the baseline's classes.dex.
           dex() {
@@ -140,11 +144,33 @@ jobs:
           KEY_PASS=${KEY_PASS:-$KS_PASS}
           ARGS=(--ks release.keystore --ks-pass "pass:$KS_PASS" --key-pass "pass:$KEY_PASS")
           [ -z "$KEY_ALIAS" ] || ARGS+=(--ks-key-alias "$KEY_ALIAS")
-          "$BT/apksigner" sign "${ARGS[@]}" --out iDroid-Performance-517-perf11-arm64.apk unsigned.apk
-          "$BT/apksigner" verify --print-certs iDroid-Performance-517-perf11-arm64.apk | grep -i "SHA-256 digest"
+          "$BT/apksigner" sign "${ARGS[@]}" --out iDroid-Performance-518-perf12-arm64.apk unsigned.apk
+          "$BT/apksigner" verify --print-certs iDroid-Performance-518-perf12-arm64.apk | grep -i "SHA-256 digest"
           rm -f release.keystore
-          sha256sum iDroid-Performance-517-perf11-arm64.apk
+          sha256sum iDroid-Performance-518-perf12-arm64.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: perf11-signed
-          path: iDroid-Performance-517-perf11-arm64.apk
+          name: perf12-signed
+          path: iDroid-Performance-518-perf12-arm64.apk
+  # Attaches the APK this run signed to the release `release` names.
+  publish:
+    if: inputs.apk && inputs.release != ''
+    needs: performance
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE: ${{ inputs.release }}
+      APK: iDroid-Performance-518-perf12-arm64.apk
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: perf12-signed
+          path: out
+      - name: Attach the signed APK
+        run: |
+          sha256sum "out/$APK"
+          curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/vnd.android.package-archive" --data-binary "@out/$APK" \
+            "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE/assets?name=$APK" | jq '{name,size,state,browser_download_url,digest}'

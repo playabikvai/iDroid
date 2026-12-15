@@ -254,7 +254,8 @@ shows `?` for that interval. Each colour lists its slot, texture index, format, 
 Metal load and store, then initial Vulkan load and store numbers. For example
 `DontCare+DontCare>1+0~6@0` means clear and initially store, final discard mask 0x6
 (slots 1 and 2), no interruptions. The mask and interruption count apply to the whole
-render encoder. Each interval includes preceding GPU stalls. A sample fits 256 intervals
+render encoder. `R1170x2532^0,1824,1170x384` is a render encoder whose draws' scissors let it load
+and store only that area; `^-` one whose scissors gave an area it could not take. Each interval includes preceding GPU stalls. A sample fits 256 intervals
 and reports truncation. Leave the variable unset for frame-rate comparisons.
 
 `--trace-draws` is `--trace` with each render pass opened up: the fragment function of

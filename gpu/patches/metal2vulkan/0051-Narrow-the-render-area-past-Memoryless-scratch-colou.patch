@@ -1,0 +1,180 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: playabikvai <playabikvai@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 08:56:01 +0000
+Subject: [PATCH] Narrow the render area past Memoryless scratch colours
+
+A render area hint (0046) narrowed a pass only where every colour
+attachment loads. Core Animation's compositor pass loads and stores its
+framebuffer beside two Memoryless scratch colours it neither loads nor
+stores (RGBA16Float and R32Float, DontCare+DontCare), so none of its
+passes was ever narrowed: each one loaded and stored the whole
+1170x2532 framebuffer.
+
+On a Mali-G610 MC2 (perf11 trace, 2026-12-15) a busy frame's command
+buffer held about ten such passes, each costing at least 1.5 ms even
+where it drew a small part of the screen, about three quarters of the
+command buffer's 34 to 51 ms, while the GPU was busy 85 to 100 percent of
+each second.
+
+A Memoryless colour whose Metal load is Clear or DontCare and whose
+store is DontCare, with no resolve, has no pixel anyone sees after the
+pass, and fragments outside the hint are never drawn, so it no longer
+keeps the pass at full reach. A stored colour, or one that is not
+Memoryless, still does.
+
+The pass trace marks a render encoder's narrowed area (^x,y,wxh), and
+^- where it had a hint it could not take.
+
+Test: render_area_hint_narrows_past_memoryless_scratch_colours.
+
+Upstream-Status: Pending
+Signed-off-by: playabikvai <playabikvai@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/pass.rs       | 21 +++++-
+ crates/metal2vulkan-runtime/src/pass_trace.rs | 12 ++++
+ .../metal2vulkan-runtime/src/tests/layouts.rs | 67 +++++++++++++++++++
+ 3 files changed, 98 insertions(+), 2 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index 8fffa33a72419dafc3f1da14d303c4573d6ac81b..07ecf8d1ef2ccc3fc2d9349ae25fa2ba4fe803ab 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1451,11 +1451,15 @@ impl Pass {
+             let mut has_target = false;
+             let mut safe = !pass.resolving;
+             if safe {
+-                for t in pass.colors.iter().flatten().chain(pass.planes.iter()) {
++                for (t, a) in (pass.colors.iter().zip(&d.color_attachments))
++                    .filter_map(|(t, a)| t.as_ref().map(|t| (t, Some(a))))
++                    .chain(pass.planes.iter().map(|t| (t, None)))
++                {
+                     has_target = true;
+                     if t.ycbcr.is_some()
+                         || t.stand_in.is_some()
+-                        || t.load != vk::AttachmentLoadOp::LOAD
++                        || (t.load != vk::AttachmentLoadOp::LOAD
++                            && !a.is_some_and(|a| scratch(t, a)))
+                     {
+                         safe = false;
+                         break;
+@@ -1727,6 +1731,19 @@ fn planes(colors: &[Option<Target>], d: &RenderPassDescriptor) -> Result<Vec<Tar
+     Ok(planes)
+ }
+ 
++/// Whether colour attachment `t` (described by `a`) is a scratch colour whose pixels no one can
++/// see after the pass: `Memoryless`, neither loaded nor stored (Metal `Clear` or `DontCare`, then
++/// `DontCare`), with no resolve. Core Animation's compositor attaches two of these beside the
++/// framebuffer it loads and stores in each pass. Pixels outside a narrowed render area are never
++/// drawn, never read and never kept, so such a colour does not keep the pass at its full reach.
++fn scratch(t: &Target, a: &RenderPassColorAttachmentDescriptor) -> bool {
++    a.store_action == StoreAction::DontCare
++        && matches!(a.load_action, LoadAction::Clear | LoadAction::DontCare)
++        && a.resolve_texture.is_none()
++        && t.resolve.is_none()
++        && t.texture.descriptor().storage_mode == crate::StorageMode::Memoryless
++}
++
+ /// Expands `rect` outward to multiples of `granularity` (at least [`REACH`] where the driver
+ /// reports 1), clamped to `reach`.
+ pub(crate) fn align_render_area(
+diff --git a/crates/metal2vulkan-runtime/src/pass_trace.rs b/crates/metal2vulkan-runtime/src/pass_trace.rs
+index 709df5868c702e4244ef905f7130bd56ab921412..2c2fd44afbe5676e504a461877090860c63576c7 100644
+--- a/crates/metal2vulkan-runtime/src/pass_trace.rs
++++ b/crates/metal2vulkan-runtime/src/pass_trace.rs
+@@ -101,6 +101,18 @@ impl Trace {
+         self.start(device, command, || {
+             let [w, h] = pass.reach;
+             let mut label = format!("R{w}x{h}");
++            // The render area where a hint narrowed it (`^x,y,wxh`), `^-` where the pass had a
++            // hint it could not take: whether the load and store reached the whole attachment.
++            let r = pass.render_area;
++            if [r.offset.x, r.offset.y] != [0, 0] || [r.extent.width, r.extent.height] != [w, h] {
++                let _ = write!(
++                    label,
++                    "^{},{},{}x{}",
++                    r.offset.x, r.offset.y, r.extent.width, r.extent.height
++                );
++            } else if desc.render_area_hint.is_some() {
++                label.push_str("^-");
++            }
+             for (i, target) in pass.colors.iter().enumerate() {
+                 let Some(t) = target else { continue };
+                 let a = &desc.color_attachments[i];
+diff --git a/crates/metal2vulkan-runtime/src/tests/layouts.rs b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+index c61b3433c9878befdfe869d0a57b80cb35b18c2c..598e33afedc48647a88ee18353c63521a6f8e574 100644
+--- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
++++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
+@@ -2132,6 +2132,73 @@ mod on_device {
+         });
+     }
+ 
++    /// Core Animation's compositor pass: the framebuffer it loads and stores beside two
++    /// `Memoryless` scratch colours it neither loads nor stores. The scratch colours do not keep
++    /// the pass at its full reach; a scratch colour that is stored, or one that is not
++    /// `Memoryless`, still does.
++    #[test]
++    fn render_area_hint_narrows_past_memoryless_scratch_colours() {
++        const W: u32 = 128;
++        const H: u32 = 128;
++        each_device("render_area_hint memoryless scratch", |name, _, device| {
++            (device.grant_indices(crate::IndexClass::Texture, 4096, 4))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let texture = |format, storage_mode, index| {
++                let mut d = TextureDescriptor::new(TextureType::Type2D, format, W, H);
++                d.usage = TextureUsage::RENDER_TARGET;
++                if storage_mode != StorageMode::Memoryless {
++                    d.usage |= TextureUsage::SHADER_READ;
++                }
++                d.storage_mode = storage_mode;
++                device
++                    .new_texture(&d, Some(index))
++                    .unwrap_or_else(|error| panic!("{name}: {error}"))
++            };
++            let framebuffer = texture(PixelFormat::BGRA8Unorm, StorageMode::Private, 4096);
++            let half = texture(PixelFormat::RGBA16Float, StorageMode::Memoryless, 4097);
++            let depth = texture(PixelFormat::R32Float, StorageMode::Memoryless, 4098);
++            let private = texture(PixelFormat::R32Float, StorageMode::Private, 4099);
++            let check_area = |scratch: &crate::Texture, load, store| {
++                let mut desc = RenderPassDescriptor::default();
++                desc.color_attachments[0].texture = Some(framebuffer.clone());
++                desc.color_attachments[0].load_action = LoadAction::Load;
++                desc.color_attachments[0].store_action = StoreAction::Store;
++                desc.color_attachments[1].texture = Some(half.clone());
++                desc.color_attachments[1].load_action = LoadAction::DontCare;
++                desc.color_attachments[1].store_action = StoreAction::DontCare;
++                desc.color_attachments[2].texture = Some(scratch.clone());
++                desc.color_attachments[2].load_action = load;
++                desc.color_attachments[2].store_action = store;
++                desc.render_area_hint = Some([36, 40, 20, 24]);
++                let pass = crate::pass::Pass::check(&device, &desc)
++                    .unwrap_or_else(|error| panic!("{name}: {error}"));
++                let r = pass.render_area;
++                [r.offset.x, r.offset.y, r.extent.width as i32, r.extent.height as i32]
++            };
++            let full = [0, 0, W as i32, H as i32];
++            assert_eq!(
++                check_area(&depth, LoadAction::DontCare, StoreAction::DontCare),
++                [36, 40, 20, 24],
++                "{name}: Memoryless DontCare+DontCare scratch colours must not block narrowing"
++            );
++            assert_eq!(
++                check_area(&depth, LoadAction::Clear, StoreAction::DontCare),
++                [36, 40, 20, 24],
++                "{name}: a Memoryless Clear+DontCare scratch colour must not block narrowing"
++            );
++            assert_eq!(
++                check_area(&private, LoadAction::DontCare, StoreAction::DontCare),
++                full,
++                "{name}: a Private colour the pass does not load must keep full reach"
++            );
++            assert_eq!(
++                check_area(&private, LoadAction::Clear, StoreAction::Store),
++                full,
++                "{name}: a Clear+Store colour must keep full reach"
++            );
++        });
++    }
++
+     /// A narrowed `render_area_hint` preserves every pixel on a `Load + Store` pass, is ignored
+     /// when `LoadAction::Clear` is set (clearing the full attachment), and a full-extent 2D color
+     /// `Clear` transitions from `UNDEFINED` cleanly.
