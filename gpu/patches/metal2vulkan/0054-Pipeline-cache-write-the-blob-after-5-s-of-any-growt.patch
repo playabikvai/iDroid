@@ -1,0 +1,328 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: playabikvai <playabikvai@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 11:21:36 +0000
+Subject: [PATCH] Pipeline cache: write the blob after 5 s of any growth, and
+ keep what the creations before the seed made
+
+A phone's host is killed, never quiesced, so the blob only ever held what
+a look wrote, and a look wrote only once the cache grew by a quarter of
+the blob. On a Mali-G610 MC2 the 6,835,386-byte blob was the same size at
+two boots an hour apart (perf13 and perf14 logs, 2026-12-15) while each
+session compiled ~1,600 new pipelines (87 s of compiles, three of them
+12.5-13.4 s): no render pipeline create of the second came back within
+1 ms. The cache also dropped what the creations before the seed compiled
+in the empty cache, every boot.
+
+A look now also writes where the cache grew by anything once 5 s
+(WRITE_SPACING) have passed since the last write or the seed; a look that
+holds a write back for the spacing makes the reaper look again when it has
+passed. The empty cache the seed replaces is kept and merged into the
+seeded one (vkMergePipelineCaches) at the next look, the last write or the
+drop, while no creation runs. Each write and the seed log one line on
+stderr: the bytes, the seed's bytes, the run's creations and how many of
+them returned within 2 ms (cache hits, as a rule).
+
+Upstream-Status: Pending
+Signed-off-by: playabikvai <playabikvai@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/cache.rs    | 144 ++++++++++++++++++--
+ crates/metal2vulkan-runtime/src/pipeline.rs |   5 +-
+ 2 files changed, 132 insertions(+), 17 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 784988530109433f64f2b74df188c825c6b91c6e..a8790eeb6742598f2332126b4b0f94476a76a78c 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -21,16 +21,24 @@
+ //!
+ //! The reaper writes the cache's data over the blob, a temporary file renamed over it and never
+ //! appended to, once creation is quiet (no creation running and none for [`QUIET_NANOS`]) after a
+-//! creation: at most once a quiet period, and only where the size the driver gives grew by at
+-//! least a quarter ([`WRITE_GROWTH_QUARTERS`]) since the last write, so a run that makes nothing
+-//! new writes nothing. The reaper's end,
++//! creation: at most once a quiet period, and only where the size the driver gives grew since the
++//! last write, by at least a quarter ([`WRITE_GROWTH_QUARTERS`]) or by anything once
++//! [`WRITE_SPACING`] has passed since the last write (or the seed), so a run that makes nothing
++//! new writes nothing, and a host that is killed (an Android app's always is) loses at most what
++//! it made in the last [`WRITE_SPACING`]: where a look finds growth too small and too soon to
++//! write, the reaper looks again once [`WRITE_SPACING`] has passed. Each write is logged on
++//! stderr in one line, with the blob's size at the seed and how many of the run's creations
++//! returned within [`FAST_CREATE_NANOS`] (cache hits, as a rule). The empty cache the creations
++//! before the seed went through is not thrown away: the next look, no creation running, merges it
++//! into the blob's (`vkMergePipelineCaches`), so a boot's first pipelines are in the next run's
++//! blob too. The reaper's end,
+ //! at a quiesce or at the device's teardown, writes it once more where the size changed at all,
+ //! so a process that ends after a quiesce, with no drop, keeps what it made: where a creation
+ //! still runs, it waits for it until the quiesce's deadline, past which it is skipped and counted
+ //! (`Metrics::pipeline_cache_writes_skipped`). The device's drop writes it where it changed since.
+-//! So the data of a device's writes over its life comes to at most six times the data it leaves,
+-//! where the cache stays within its bound: the looks' to at most five times the last one's (each
+-//! write at most four fifths of the next), and the last write's to what it leaves. A crash between
++//! The quarter's writes come to at most five times the last one's (each at most four fifths of the
++//! next); the spacing's add at most one write each [`WRITE_SPACING`] of a run that keeps making
++//! pipelines, and none once it stops. A crash between
+ //! writes loses the pipelines made since the last. After a look that wrote nothing, those are less
+ //! than a quarter of the last write's size, under a fifth of the cache; a kill during a burst of
+ //! creation, before the quiet period ends and a look writes, loses everything made since the last
+@@ -177,6 +185,14 @@ const QUIET_NANOS: u64 = 20_000_000;
+ /// rather than quiesced then lost up to half of what it compiled, every boot, which on a driver
+ /// whose creates are slow (PowerVR's, tens of milliseconds each) is seconds of stalls again.
+ const WRITE_GROWTH_QUARTERS: u64 = 1;
++/// How long after the last write (or the seed) a look writes the cache's data where it grew by
++/// anything at all: 5 s, in nanoseconds of [`host_time`]. A quarter of a blob of megabytes is a
++/// burst of compiles that one session may never reach, and an Android host is killed rather than
++/// quiesced, so without it a phone compiled the same pipelines every boot.
++const WRITE_SPACING: u64 = 5_000_000_000;
++/// A creation that returns within this many nanoseconds (2 ms) counts as fast in the write's log
++/// line: a hit in the pipeline cache, as a rule.
++const FAST_CREATE_NANOS: u64 = 2_000_000;
+ /// The age past which a blob's temporary file ([`write_whole`]) is a write's that ended before its
+ /// rename, its process killed or crashed, and the seed's prune removes it ([`prune_blobs`]): a
+ /// write's file lives only for that write. A younger one, of a write another process may still
+@@ -1073,6 +1089,19 @@ pub(crate) struct Caches {
+     created: AtomicU64,
+     /// Set by a creation's end, cleared by the reaper's look at the cache.
+     grown: AtomicBool,
++    /// Set by a look that found the cache grown but did not write it ([`WRITE_SPACING`]), cleared
++    /// by a write: the reaper looks again once the spacing has passed.
++    dirty: AtomicBool,
++    /// When the blob was last written, or the seed ended, in nanoseconds of [`host_time`].
++    wrote_at: AtomicU64,
++    /// The blob's data size at the seed, 0 where none was taken; the run's writes; its creations,
++    /// and those that returned within [`FAST_CREATE_NANOS`]; its creations before the seed: what
++    /// each write's log line says.
++    seed_bytes: AtomicU64,
++    blob_writes: AtomicU64,
++    creates: AtomicU64,
++    fast_creates: AtomicU64,
++    before_seed: AtomicU64,
+     /// [`PIPELINE_CACHE_BOUND`], lower in a test.
+     bound: AtomicU64,
+     /// The lowerings, refusals and records waiting for the reaper to write them.
+@@ -1180,6 +1209,10 @@ struct Pipelines {
+     current: Option<Arc<PipelineCache>>,
+     /// The caches a fresh one or the blob's replaced, each destroyed once no creation holds it.
+     retired: Vec<Arc<PipelineCache>>,
++    /// The empty cache the blob's replaced at the seed, with what the creations before the seed
++    /// compiled in it: merged into the current cache at the next look (or the last write, or the
++    /// drop), no creation running, then destroyed.
++    pre_seed: Option<Arc<PipelineCache>>,
+     /// The size of the current cache's data when the blob was last written from it, or its write
+     /// skipped past the bound, or when it was made: what the next write must grow past.
+     written: u64,
+@@ -1326,6 +1359,7 @@ pub(crate) fn creation(core: &Core) -> Creation<'_> {
+     if pipelines.seeding {
+         // Through the empty cache: what it compiles is not in this run's blob.
+         core.counters.count(Metric::CreationsBeforeSeed);
++        caches.before_seed.fetch_add(1, Relaxed);
+     }
+     let cache = pipelines.current.clone();
+     drop(pipelines);
+@@ -1388,6 +1422,7 @@ impl Caches {
+                 seeding: false,
+                 current: None,
+                 retired: Vec::new(),
++                pre_seed: None,
+                 written: 0,
+             }),
+             made: Condvar::new(),
+@@ -1395,6 +1430,13 @@ impl Caches {
+             creating: AtomicUsize::new(0),
+             created: AtomicU64::new(0),
+             grown: AtomicBool::new(false),
++            dirty: AtomicBool::new(false),
++            wrote_at: AtomicU64::new(0),
++            seed_bytes: AtomicU64::new(0),
++            blob_writes: AtomicU64::new(0),
++            creates: AtomicU64::new(0),
++            fast_creates: AtomicU64::new(0),
++            before_seed: AtomicU64::new(0),
+             bound: AtomicU64::new(PIPELINE_CACHE_BOUND),
+             pending: Mutex::new(Pending::new(PENDING_BYTES)),
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+@@ -1699,6 +1741,15 @@ impl Caches {
+         }
+         // Where no blob was taken, the empty cache stays the one creations take.
+         lock(&self.pipelines).seeding = false;
++        self.wrote_at.store(host_time(), Relaxed);
++        if self.blob.get().is_some() {
++            eprintln!(
++                "metal2vulkan: pipeline cache: seeded with {} bytes from the blob, {} creations \
++                 before it (merged at the next look)",
++                self.seed_bytes.load(Relaxed),
++                self.before_seed.load(Relaxed),
++            );
++        }
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         self.seeded
+             .store(true, std::sync::atomic::Ordering::Release);
+@@ -1723,10 +1774,13 @@ impl Caches {
+         let written = unsafe { data_size(device, seeded) };
+         let mut pipelines = lock(&self.pipelines);
+         let empty = pipelines.current.replace(Arc::new(PipelineCache(seeded)));
+-        pipelines.retired.extend(empty);
++        // Kept to be merged at the next look, not retired: what the creations before the seed
++        // compiled in it belongs in this run's blob.
++        pipelines.pre_seed = empty;
+         pipelines.written = written;
+         pipelines.seeding = false;
+         drop(pipelines);
++        self.seed_bytes.store(written, Relaxed);
+         counters.set(Gauge::PipelineCacheBytes, written);
+         // SAFETY: the caller's contract.
+         unsafe { self.reap(device) };
+@@ -1736,14 +1790,53 @@ impl Caches {
+     /// [`host_time`]: none where no creation ended since its last look; else once creation has
+     /// been quiet, no creation running and none ending, for [`QUIET_NANOS`], zero once it has.
+     pub(crate) fn look_in(&self, now: u64) -> Option<Duration> {
+-        if !self.grown.load(SeqCst) {
++        let grown = self.grown.load(SeqCst);
++        if !grown && !self.dirty.load(SeqCst) {
+             return None;
+         }
+         if self.creating.load(SeqCst) > 0 {
+             return Some(Duration::from_nanos(QUIET_NANOS));
+         }
+-        let quiet = self.created.load(Relaxed).saturating_add(QUIET_NANOS);
+-        Some(Duration::from_nanos(quiet.saturating_sub(now)))
++        let mut due = self.created.load(Relaxed).saturating_add(QUIET_NANOS);
++        if !grown {
++            // Only a write the spacing held back is owed: look once the spacing has passed.
++            due = due.max(self.wrote_at.load(Relaxed).saturating_add(WRITE_SPACING));
++        }
++        Some(Duration::from_nanos(due.saturating_sub(now)))
++    }
++
++    /// A creation through the cache returned after `nanos`: counted for the write's log line.
++    pub(crate) fn note_create(&self, nanos: u64) {
++        self.creates.fetch_add(1, Relaxed);
++        if nanos <= FAST_CREATE_NANOS {
++            self.fast_creates.fetch_add(1, Relaxed);
++        }
++    }
++
++    /// Merges the empty cache the creations before the seed went through into `current`, then
++    /// destroys it, where no creation holds it.
++    ///
++    /// # Safety
++    ///
++    /// `device` is the device of the caches, and no creation runs: `current` is the
++    /// merge's destination, which must not be in use.
++    unsafe fn merge_pre_seed(&self, device: &ash::Device, current: vk::PipelineCache) {
++        let mut pipelines = lock(&self.pipelines);
++        let Some(pre) = pipelines.pre_seed.take() else {
++            return;
++        };
++        if Arc::strong_count(&pre) != 1 {
++            pipelines.pre_seed = Some(pre);
++            return;
++        }
++        drop(pipelines);
++        // SAFETY: both caches are the device's; no creation runs, so neither is in use.
++        let merged = unsafe { device.merge_pipeline_caches(current, &[pre.0]) };
++        if let Err(result) = merged {
++            eprintln!("metal2vulkan: pipeline cache: the pre-seed cache's merge failed: {result:?}");
++        }
++        // SAFETY: as above; this was its last holder.
++        unsafe { destroy(device, [pre]) };
+     }
+ 
+     /// [`Caches::creations`] held shared, for a creation: at once where no look holds it, else
+@@ -1790,6 +1883,8 @@ impl Caches {
+             return;
+         };
+         self.grown.store(false, SeqCst);
++        // Set again by this look where it holds a write back for the spacing.
++        self.dirty.store(false, SeqCst);
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         self.held_alone(true);
+         // SAFETY: the caller's contract; no creation runs while `alone` is held.
+@@ -1822,6 +1917,8 @@ impl Caches {
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         self.alone_hold.pass();
+         let current = lock(&self.pipelines).current.clone()?;
++        // SAFETY: the caller's contract: no creation runs.
++        unsafe { self.merge_pre_seed(device, current.0) };
+         // SAFETY: the cache is the device's.
+         let size = unsafe { data_size(device, current.0) };
+         counters.set(Gauge::PipelineCacheBytes, size);
+@@ -1840,12 +1937,14 @@ impl Caches {
+             return None;
+         }
+         let written = lock(&self.pipelines).written;
++        let spaced = host_time() >= self.wrote_at.load(Relaxed).saturating_add(WRITE_SPACING);
++        let grew = size >= written.saturating_add(written / 4 * WRITE_GROWTH_QUARTERS);
++        if size > written && !grew && !spaced && self.blob_to_write().is_some() {
++            self.dirty.store(true, SeqCst);
++        }
+         let path = self
+             .blob_to_write()
+-            .filter(|_| {
+-                size > written
+-                    && size >= written.saturating_add(written / 4 * WRITE_GROWTH_QUARTERS)
+-            })?;
++            .filter(|_| size > written && (grew || spaced))?;
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         counters.read_cache_data();
+         // SAFETY: the cache is the device's.
+@@ -1891,6 +1990,16 @@ impl Caches {
+         if write_whole(path, &[&frame(data), data]).is_ok() {
+             counters.cache_written(24 + len);
+             lock(&self.pipelines).written = size;
++            self.dirty.store(false, SeqCst);
++            self.wrote_at.store(host_time(), Relaxed);
++            let writes = self.blob_writes.fetch_add(1, Relaxed) + 1;
++            eprintln!(
++                "metal2vulkan: pipeline cache: blob written, {len} bytes (seeded with {}), write \
++                 {writes} of the run; {} creations, {} of them within 2 ms",
++                self.seed_bytes.load(Relaxed),
++                self.creates.load(Relaxed),
++                self.fast_creates.load(Relaxed),
++            );
+             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+             self.writes
+                 .fetch_add(1, std::sync::atomic::Ordering::Release);
+@@ -1944,6 +2053,8 @@ impl Caches {
+         let Some(current) = current else {
+             return;
+         };
++        // SAFETY: no creation runs while `alone` is held.
++        unsafe { self.merge_pre_seed(device, current.0) };
+         // SAFETY: the cache is the device's, and no creation runs while `alone` is held.
+         let size = unsafe { data_size(device, current.0) };
+         if size == written {
+@@ -1975,6 +2086,8 @@ impl Caches {
+             (pipelines.current.take(), pipelines.written)
+         };
+         if let Some(current) = &current {
++            // SAFETY: the caller's contract: no creation runs.
++            unsafe { self.merge_pre_seed(device, current.0) };
+             // SAFETY: the cache is the device's.
+             let size = unsafe { data_size(device, current.0) };
+             if let Some(path) = self.blob_to_write().filter(|_| size != written) {
+@@ -1988,7 +2101,8 @@ impl Caches {
+         }
+         let mut pipelines = lock(&self.pipelines);
+         // SAFETY: the caches are the device's, and no creation runs.
+-        unsafe { destroy(device, pipelines.retired.drain(..).chain(current)) };
++        let pre_seed = pipelines.pre_seed.take();
++        unsafe { destroy(device, pipelines.retired.drain(..).chain(pre_seed).chain(current)) };
+         counters.set(Gauge::PipelineCacheBytes, 0);
+     }
+ }
+diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
+index c6c340488ff63d5d23aaf6285234a712a0d10d39..d1763a8f8dd3348e92d4cde095fcd0812b14e849 100644
+--- a/crates/metal2vulkan-runtime/src/pipeline.rs
++++ b/crates/metal2vulkan-runtime/src/pipeline.rs
+@@ -1816,8 +1816,9 @@ pub(crate) fn made_through_cache(
+     // one pipeline, not the process.
+     let handle = creation.handle();
+     let made = crate::driver_guard::guarded(|| create(handle));
+-    core.counters
+-        .pipeline_creation(host_time().saturating_sub(began));
++    let took = host_time().saturating_sub(began);
++    core.counters.pipeline_creation(took);
++    core.caches.note_create(took);
+     drop(creation);
+     let made = match made {
+         Ok(made) => made,

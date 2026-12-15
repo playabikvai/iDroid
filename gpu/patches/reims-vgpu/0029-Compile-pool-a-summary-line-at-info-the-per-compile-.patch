@@ -1,0 +1,192 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: playabikvai <playabikvai@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 11:27:59 +0000
+Subject: [PATCH] Compile pool: a summary line at info, the per-compile lines
+ staying at debug
+
+A phone's host ran with the pool's debug lines on to see where its slow
+creates went: 18,000 lines (3 MB) in a four-minute session, 8,950
+pipeline compiles. The pool now keeps a summary and writes it at info
+once it has been idle for 5 s after compiles, or each 30 s while they go
+on: the compiles since the last line and their time, the totals since the
+start, those over 100 ms and over 1 s, and the five slowest with their
+description (cut at 200 bytes).
+
+Upstream-Status: Pending
+Signed-off-by: playabikvai <playabikvai@users.noreply.github.com>
+---
+ crates/reims-vgpu/src/graphics/compile.rs | 124 +++++++++++++++++++++-
+ 1 file changed, 120 insertions(+), 4 deletions(-)
+
+diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
+index 110e305b7e46dadac5ec3dbcb4ec45a6d427043f..1b22bc72b4d3d8ba7f89715888554c1a5be73fc0 100644
+--- a/crates/reims-vgpu/src/graphics/compile.rs
++++ b/crates/reims-vgpu/src/graphics/compile.rs
+@@ -39,7 +39,10 @@
+ //! kernels can still hold every thread between them.
+ //!
+ //! **The times.** Each compile's wait and run time is logged at debug
+-//! (`reims_vgpu::graphics::compile`), and, in the profiling trace
++//! (`reims_vgpu::graphics::compile`), and a summary at info ([`Summary`]): once the pool has been
++//! idle for [`SUMMARY_IDLE`] after compiles, or each [`SUMMARY_EVERY`] while they go on, one line
++//! with the compiles since the last, the totals since the start, and the [`SLOWEST`] slowest
++//! with their description; and, in the profiling trace
+ //! ([`reims_vgpu_vulkan::core::trace`]), its hand-over, start and end as `cmphand`, `cmpstart`
+ //! and `cmpend` events, each with the object's id.
+ //!
+@@ -156,6 +159,92 @@ const MAX_THREADS: usize = 4;
+ /// The target of each compile's line.
+ const LOG_TARGET: &str = "reims_vgpu::graphics::compile";
+ 
++/// How long the pool is idle after compiles before their summary line ([`Summary`]).
++const SUMMARY_IDLE: Duration = Duration::from_secs(5);
++/// How often the summary line is written while compiles go on.
++const SUMMARY_EVERY: Duration = Duration::from_secs(30);
++/// How many of the slowest compiles the summary names.
++const SLOWEST: usize = 5;
++/// The bytes of a compile's description the summary keeps.
++const SLOWEST_TEXT: usize = 200;
++
++/// The compiles' summary (the module doc, "The times"): the totals since the pool started, those
++/// since the last line, and the slowest compiles with their text.
++#[derive(Default)]
++struct Summary {
++    count: u64,
++    total: Duration,
++    over_100ms: u64,
++    over_1s: u64,
++    since_count: u64,
++    since_total: Duration,
++    slowest: Vec<(Duration, String)>,
++    /// When the last line was written, or the first compile ended.
++    last: Option<MonoTime>,
++}
++
++impl Summary {
++    /// Counts a compile of `text` that ran `took`, ending at `now`; the line to write, where one
++    /// is due: `idle` says no compile waits or runs.
++    fn note(&mut self, text: &str, took: Duration, now: MonoTime, idle: bool) -> Option<String> {
++        self.count += 1;
++        self.total += took;
++        self.since_count += 1;
++        self.since_total += took;
++        if took >= Duration::from_millis(100) {
++            self.over_100ms += 1;
++        }
++        if took >= Duration::from_secs(1) {
++            self.over_1s += 1;
++        }
++        if self.slowest.len() < SLOWEST || self.slowest.last().is_some_and(|(t, _)| took > *t) {
++            let mut cut = text.len().min(SLOWEST_TEXT);
++            while !text.is_char_boundary(cut) {
++                cut -= 1;
++            }
++            self.slowest.push((took, text.get(..cut).unwrap_or_default().to_owned()));
++            self.slowest.sort_by(|a, b| b.0.cmp(&a.0));
++            self.slowest.truncate(SLOWEST);
++        }
++        let last = *self.last.get_or_insert(now);
++        let since = now.saturating_duration_since(last);
++        if !(since >= SUMMARY_EVERY || (idle && since >= SUMMARY_IDLE)) {
++            return None;
++        }
++        Some(self.line(now))
++    }
++
++    /// The pool went idle with compiles not yet in a line, at `now`: their line, where it is due.
++    fn idle(&mut self, now: MonoTime) -> Option<String> {
++        let last = self.last?;
++        (self.since_count > 0 && now.saturating_duration_since(last) >= SUMMARY_IDLE)
++            .then(|| self.line(now))
++    }
++
++    fn line(&mut self, now: MonoTime) -> String {
++        let ms = |d: Duration| d.as_secs_f64() * 1e3;
++        let since = self.last.map_or(Duration::ZERO, |last| now.saturating_duration_since(last));
++        let mut line = format!(
++            "compiles: {} in the last {:.1} s, {:.1} s compiling; {} since the start, {:.1} s \
++             compiling, {} over 100 ms, {} over 1 s; slowest:",
++            self.since_count,
++            since.as_secs_f64(),
++            self.since_total.as_secs_f64(),
++            self.count,
++            self.total.as_secs_f64(),
++            self.over_100ms,
++            self.over_1s,
++        );
++        for (took, text) in &self.slowest {
++            line.push_str(&format!(" [{:.1} ms {text}]", ms(*took)));
++        }
++        self.since_count = 0;
++        self.since_total = Duration::ZERO;
++        self.last = Some(now);
++        line
++    }
++}
++
+ /// The degradation code of a compute pipeline create held for its stage's fill that is answered
+ /// refused: after the fill breached or failed, its make's first refusal, or after a fill that
+ /// filled the store, its make's refusal again. Counted once a create, so a run's count is how
+@@ -431,6 +520,7 @@ struct Shared {
+     state: Mutex<PoolState>,
+     waiting: Condvar,
+     now: Now,
++    summary: Mutex<Summary>,
+ }
+ 
+ /// The device's compile threads, which serve the contexts in turns (the module doc, "Turns").
+@@ -468,6 +558,7 @@ impl CompilePool {
+             state: Mutex::new(PoolState::default()),
+             waiting: Condvar::new(),
+             now,
++            summary: Mutex::new(Summary::default()),
+         });
+         #[cfg(test)]
+         let gate = Arc::new(Gate::default());
+@@ -652,7 +743,22 @@ fn next_compile(shared: &Shared) -> Option<Queued> {
+         if state.closed {
+             return None;
+         }
+-        shared.waiting.wait(&mut state);
++        let owed = shared.summary.lock().since_count > 0;
++        if !owed {
++            shared.waiting.wait(&mut state);
++            continue;
++        }
++        // Compiles not yet in a summary line: wake once the pool has been idle long enough.
++        let timed_out = shared.waiting.wait_for(&mut state, SUMMARY_IDLE).timed_out();
++        let idle = state.waiting() == 0
++            && state.running.values().all(|&n| n == 0)
++            && state.prepasses_running == 0;
++        if timed_out && idle {
++            let line = shared.summary.lock().idle((shared.now)());
++            if let Some(line) = line {
++                log::info!(target: LOG_TARGET, "{line}");
++            }
++        }
+     }
+ }
+ 
+@@ -717,10 +823,20 @@ fn run(shared: &Shared, queued: Queued) {
+         ms(started.saturating_duration_since(handed)),
+         ms(ended.saturating_duration_since(started)),
+     );
+-    shared.state.lock().ended(of.context(), of.kind);
++    let idle = {
++        let mut state = shared.state.lock();
++        state.ended(of.context(), of.kind);
++        state.waiting() == 0
++            && state.running.values().all(|&n| n == 0)
++            && state.prepasses_running == 0
++    };
+     // Wake waiters (pre-pass limit or snapshot quiesce wait_idle).
+     shared.waiting.notify_all();
+-    reims_vgpu_vulkan::os::make_ended(ended.saturating_duration_since(started));
++    let took = ended.saturating_duration_since(started);
++    if let Some(line) = shared.summary.lock().note(&text, took, ended, idle) {
++        log::info!(target: LOG_TARGET, "{line}");
++    }
++    reims_vgpu_vulkan::os::make_ended(took);
+ }
+ 
+ /// A gate the tests shut to hold every compile.

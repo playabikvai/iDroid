@@ -135,6 +135,11 @@ final class Gpu {
                 List<String> cmd = new ArrayList<>();
                 cmd.add(host.getPath());
                 cmd.addAll(driver(c, drv));
+                // No performance hint session unless a file frame-hint is beside the root: it
+                // reported each frame's swap to picture (~48 ms at the median, the GPU's time and
+                // its queue) against a 12.5 ms target, so the system held the CPUs boosted for a
+                // GPU-bound frame, heat that throttles the GPU (thermal status 2).
+                if (!new File(home, "frame-hint").exists()) cmd.add("--no-frame-hint");
                 List<String> flags = Kernel.lines(new File(home, "gpu-host.args"));
                 if (flags.isEmpty() && device == Device.PHONE)
                     Collections.addAll(cmd, "--env", "M2V_TRACE_PASSES=256");
@@ -384,9 +389,9 @@ final class Gpu {
         b.environment().put("MESA_SHADER_CACHE_DIR", mesaCache.getPath());
         b.environment().put("MESA_SHADER_CACHE_MAX_SIZE", "512M");
         if (small) b.environment().put("M2V_SMALL_FLOOR", "1");
-        // Each pipeline compile's wait and run times in the log (the compile pool's debug lines),
-        // and the library's warnings once a kind: what the first minutes' slow creates spend.
-        b.environment().put("REIMS_VGPU_LOG", "warn,reims_vgpu::graphics::compile=debug");
+        // The compile pool's summary lines (count, time, the slowest) in the log, and the
+        // library's warnings once a kind.
+        b.environment().put("REIMS_VGPU_LOG", "warn,reims_vgpu::graphics::compile=info");
         b.environment().put("TMPDIR", new File(dir, "tmp").getPath());
         return b.start();
     }
@@ -470,11 +475,11 @@ final class Gpu {
                 "--system-env", "CA_DISABLE_COMPUTE_COPY_BASE_MIP=1",
                 "--system-env", "CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1");
         // Core Animation's server keeps a frame more in flight from the first frame, as it does
-        // by itself only after some twenty frames in a row came late: the CPU's encode of the
-        // next frame then runs beside the GPU's draw of this one, where a GPU that takes 15-20 ms
-        // a frame otherwise loses every other vsync at the start of each animation. One frame
-        // more latency, and nothing drawn differently.
-        Collections.addAll(o, "--system-env", "CA_FORCE_TRIPLE_BUFFERED_LATENCY=1");
+        // by itself only after some twenty frames in a row came late, where a file
+        // ca-triple-buffered is beside the root: opt-in, as the one log with it on (perf14)
+        // could not show it helped. One frame more latency, and nothing drawn differently.
+        if (home != null && new File(home, "ca-triple-buffered").exists())
+            Collections.addAll(o, "--system-env", "CA_FORCE_TRIPLE_BUFFERED_LATENCY=1");
         // iOS draws as often as this screen refreshes, up to the rate the system allows.
         // The fastest advertised mode can be above that (a 165 Hz mode on a panel capped
         // at 120 Hz): asking for it makes SurfaceFlinger repeat and drop frames unevenly.
