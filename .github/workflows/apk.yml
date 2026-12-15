@@ -11,11 +11,34 @@ on:
         description: Probe Core Animation's kernels as metal2vulkan compiles them (gpu/tests/ca-probe)
         type: boolean
         default: false
+      publish:
+        description: Attach perf11's signed APK (run 49430377557) to its draft release
+        type: boolean
+        default: false
 permissions:
   contents: read
 env:
   IPSW_URL: https://updates.cdn-apple.com/2026FallFCS/c88fcdd7-5c0b-4f57-81f3-42fc081327fc/iPhone14,7_27.2.1_24B156_Restore.ipsw
 jobs:
+  # Attaches the APK the perf11 build signed to the release made for it, after checking its digest.
+  publish:
+    if: inputs.publish
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE: "482502139"
+      APK: iDroid-Performance-517-perf11-arm64.apk
+    steps:
+      - name: Attach the signed APK
+        run: |
+          gh run download 49430377557 -R "$GITHUB_REPOSITORY" -n perf11-signed -D out
+          echo "721bb64ed7a023e45b0fd6d40a1d62b8086682de91835d10045f8e494120c6dc  out/$APK" | sha256sum -c -
+          curl -fsS -X POST -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            -H "Content-Type: application/vnd.android.package-archive" --data-binary "@out/$APK" \
+            "https://uploads.github.com/repos/$GITHUB_REPOSITORY/releases/$RELEASE/assets?name=$APK" | jq '{name,size,state,browser_download_url,digest}'
   # What metal2vulkan makes of Core Animation's compute kernels for a Mali-G610-like profile
   # (gpu/tests/ca-probe): names, facts and instruction counts in the log. The library is read
   # from the firmware on the runner, as the Test workflow's guest job reads its root, and
