@@ -114,7 +114,7 @@ jobs:
           }
           rm -rf prior && cp -R app/src prior
           G=prior/dev/idroid/panel/Gpu.java
-          sed -i -e '/CA_DISABLE_COMPUTE_CLASSIC_VAR_BLUR=1/d' -e '/CA_DISABLE_COMPUTE_COPY_BASE_MIP=1/d' -e '/CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1/d' -e '/CA_FORCE_TRIPLE_BUFFERED_LATENCY=1/d' -e '/REIMS_VGPU_LOG/d' \
+          sed -i -e '/CA_DISABLE_COMPUTE_CLASSIC_VAR_BLUR=1/d' -e '/CA_DISABLE_COMPUTE_COPY_BASE_MIP=1/d' -e '/CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1/d' -e '/Core Animation.s server keeps a frame more in flight/,/CA_FORCE_TRIPLE_BUFFERED_LATENCY=1/d' -e '/Each pipeline compile.s wait and run times/,/REIMS_VGPU_LOG/d' \
             -e 's/"CA_DISABLE_BACKDROP_COMPUTE=1",$/"CA_DISABLE_BACKDROP_COMPUTE=1");/' "$G"
           dex build-prior prior
           dex build-dex app/src
