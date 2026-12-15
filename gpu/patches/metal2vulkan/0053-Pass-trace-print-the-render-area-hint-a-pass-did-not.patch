@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: playabikvai <playabikvai@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 09:38:36 +0000
+Subject: [PATCH] Pass trace: print the render area hint a pass did not take
+
+A pass the hint did not narrow showed ^- alone, which cannot tell a hint
+that reaches the whole attachment (a draw's scissor covers it) from one
+an attachment kept from narrowing. On a Mali-G610 MC2 (perf12 trace,
+2026-12-15) 47 of Core Animation's 82 sampled full-screen compositor
+passes showed ^-, beside 16 of the same shape that were narrowed. The
+trace now writes the hint after it: ^-x,y,wxh.
+
+Upstream-Status: Pending
+Signed-off-by: playabikvai <playabikvai@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/pass_trace.rs | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass_trace.rs b/crates/metal2vulkan-runtime/src/pass_trace.rs
+index 2c2fd44afbe5676e504a461877090860c63576c7..5bb828d784a8ce5748cb30fa3be41b931226119a 100644
+--- a/crates/metal2vulkan-runtime/src/pass_trace.rs
++++ b/crates/metal2vulkan-runtime/src/pass_trace.rs
+@@ -101,8 +101,9 @@ impl Trace {
+         self.start(device, command, || {
+             let [w, h] = pass.reach;
+             let mut label = format!("R{w}x{h}");
+-            // The render area where a hint narrowed it (`^x,y,wxh`), `^-` where the pass had a
+-            // hint it could not take: whether the load and store reached the whole attachment.
++            // The render area where a hint narrowed it (`^x,y,wxh`), `^-` and the hint where the
++            // pass had one it did not take (`^-x,y,wxh`): the hint reaches the whole attachment,
++            // or an attachment keeps the pass at its full reach.
+             let r = pass.render_area;
+             if [r.offset.x, r.offset.y] != [0, 0] || [r.extent.width, r.extent.height] != [w, h] {
+                 let _ = write!(
+@@ -110,8 +111,8 @@ impl Trace {
+                     "^{},{},{}x{}",
+                     r.offset.x, r.offset.y, r.extent.width, r.extent.height
+                 );
+-            } else if desc.render_area_hint.is_some() {
+-                label.push_str("^-");
++            } else if let Some([x, y, hw, hh]) = desc.render_area_hint {
++                let _ = write!(label, "^-{x},{y},{hw}x{hh}");
+             }
+             for (i, target) in pass.colors.iter().enumerate() {
+                 let Some(t) = target else { continue };

@@ -1,0 +1,308 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: playabikvai <playabikvai@users.noreply.github.com>
+Date: Tue, 15 Dec 2026 09:38:36 +0000
+Subject: [PATCH] Runtime: open a deferred pass at its first in-pass command
+ too
+
+0048 lets an inline pass's first draw record its shadow copy, feedback
+move, alias move or over-buffer copy ahead of the pass's begin, with no
+rendering interrupted, but left the passes that record their drawing
+subpass into a secondary (0044, a pass with a Memoryless scratch colour
+whose store it may omit) open from the encoder's begin. Such a pass's
+first such draw ended a rendering that had drawn nothing: its primary
+began the pass with every store kept, the Memoryless scratch's too,
+executed the empty secondary, stored the clear, recorded the copy,
+and began again loading what it stored.
+
+Core Animation draws its blur pyramids this way on a device without
+the attachment feedback loop: each pass renders level n of a texture
+beside a Memoryless RGBA16Float scratch, sampling the texture for
+level n-1. On a Mali-G610 MC2 (perf12 trace, 2026-12-15) every one of
+the 78 such passes sampled was interrupted (@1), lost the scratch's
+omitted store (no ~2 in the trace), and cost 7.8 ns a pixel at the
+median against 1.7 ns for the passes that were not; the second level
+of a 704x1152 chain cost 1.3 to 2.6 ms, more than its first level.
+Those passes were 25 ms of the 326 ms of render passes sampled.
+
+A deferred pass now counts as open at its first in-pass command, as an
+inline one does: ensure_pass_open only marks it, since its secondary
+records from the encoder's begin, and an interrupt before that records
+its work in the primary ahead of the begin that executes the
+secondary, forgetting what the command buffer holds bound there, so
+the secondary's draws bind their own again. execute_deferred marks
+the pass open. The stores it may omit stay deferred.
+
+For the device tests, M2V_TEST_NO_FEEDBACK_LOOP opens a device that
+has the loop (lavapipe) as one without it, so the render pass objects'
+path runs there.
+
+Test: every_device_samples_a_lower_level_in_a_scratch_pass_without_interrupting_it
+(lavapipe, with M2V_TEST_NO_FEEDBACK_LOOP: no interruption, stores
+still deferred, one shadow copy, exact texels; it fails without this
+change).
+
+Upstream-Status: Pending
+Signed-off-by: playabikvai <playabikvai@users.noreply.github.com>
+---
+ crates/metal2vulkan-runtime/src/command.rs    |   2 +-
+ crates/metal2vulkan-runtime/src/floor.rs      |  17 ++-
+ .../src/render_encoder.rs                     |  41 ++++---
+ crates/metal2vulkan-runtime/src/tests/draw.rs | 102 ++++++++++++++++++
+ 4 files changed, 147 insertions(+), 15 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
+index 004fd3b7d84a0a232e94b2e3b59b178f7b832a6c..d1a02381a079bde202ac4b51ce34a2a921714abc 100644
+--- a/crates/metal2vulkan-runtime/src/command.rs
++++ b/crates/metal2vulkan-runtime/src/command.rs
+@@ -1279,7 +1279,7 @@ impl Building {
+         }
+     }
+ 
+-    fn forget_bindings(&mut self) {
++    pub(crate) fn forget_bindings(&mut self) {
+         self.bound = None;
+         self.views.unbound();
+         self.drawn = None;
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 6dbbd991254e4986d92baa9cc4dbea477d4bc9e4..2bc9aebac8d96054997f4dd6ff70a5faf829a45b 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -856,6 +856,20 @@ pub(crate) fn small() -> bool {
+     *SMALL.get_or_init(|| std::env::var_os("M2V_SMALL_FLOOR").is_some())
+ }
+ 
++/// For the device tests: `M2V_TEST_NO_FEEDBACK_LOOP` set opens every device as one without the
++/// attachment feedback loop, so a device that has it (lavapipe) also runs the render pass objects'
++/// path a device without it takes (`crate::render_pass`). Outside the tests, never.
++fn without_feedback_loop() -> bool {
++    #[cfg(test)]
++    {
++        std::env::var_os("M2V_TEST_NO_FEEDBACK_LOOP").is_some()
++    }
++    #[cfg(not(test))]
++    {
++        false
++    }
++}
++
+ /// A compute workgroup's threads, in all and along each of the first two axes, under the
+ /// small floor ([`small`]).
+ pub(crate) const SMALL_WORKGROUP: u32 = 512;
+@@ -1717,7 +1731,8 @@ pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities
+     // (`arrays::SAMPLED_ELEMENTS`): every device that meets it reads attachments.
+     let attachment_reads = true;
+     let feedback_loop = ATTACHMENT_READ_EXTENSIONS.iter().all(|&name| listed(name))
+-        && (ATTACHMENT_READS.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
++        && (ATTACHMENT_READS.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE)
++        && !without_feedback_loop();
+     if feedback_loop {
+         for feature in ATTACHMENT_READS {
+             *(feature.field)(&mut features) = vk::TRUE;
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 1c1ec10ac180c4420b0990d8c5dbf887ee49b4ad..569b30b66db890da4161653e07fcf0aa4cb21d41 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -871,10 +871,12 @@ pub struct RenderCommandEncoder {
+     /// The command buffer the pass records into, initially a secondary for optional stores.
+     command: vk::CommandBuffer,
+     deferred: Option<Deferred>,
+-    /// Whether `Pass::begin` (or a deferred secondary pass) has opened the Vulkan rendering.
+-    /// Kept false for inline passes until the first draw (or `end`), so pre-draw barriers,
+-    /// shadow copies, feedback layout moves and alias moves run before the first begin with no
+-    /// empty render-pass interruption.
++    /// Whether the pass's first in-pass command has come: an inline pass has called `Pass::begin`,
++    /// and a deferred one (`deferred`) has recorded into its secondary. Kept false until the first
++    /// draw (or `end`), so pre-draw barriers, shadow copies, feedback layout moves and alias moves
++    /// run before the rendering opens with no empty render-pass interruption: an inline pass's
++    /// before its first begin, a deferred pass's in its primary before the begin that executes its
++    /// secondary, which keeps the stores it may omit.
+     pass_open: bool,
+     /// The vertex function's argument tables, then the fragment function's, then a mesh state's
+     /// object function's and mesh function's ([`crate::render::OBJECT`], [`crate::render::MESH`]).
+@@ -1040,14 +1042,13 @@ impl CommandBuffer {
+                     positions: pass.positions.is_some(),
+                     ..Raster::default()
+                 };
+-                let pass_open = deferred.is_some();
+                 Ok(RenderCommandEncoder {
+                     command_buffer: self.clone(),
+                     core,
+                     building: Some(building),
+                     command,
+                     deferred,
+-                    pass_open,
++                    pass_open: false,
+                     tables: std::array::from_fn(|_| Tables::new()),
+                     pipeline: None,
+                     base: None,
+@@ -5592,6 +5593,7 @@ impl RenderCommandEncoder {
+             // SAFETY: same as begin. Keep subsequent recording valid. Commit will fail.
+             unsafe { self.pass.begin(device, primary, false) }
+         }
++        self.pass_open = true;
+         self.inputs_bound = false;
+         self.dirty = ALL;
+         self.topology = None;
+@@ -5599,13 +5601,18 @@ impl RenderCommandEncoder {
+         self.push_filled = false;
+     }
+ 
+-    /// Opens an inline rendering on demand before the first in-pass command or `end`.
++    /// Opens an inline rendering on demand before the first in-pass command or `end`. A deferred
++    /// pass's secondary records from the encoder's begin, inside the pass's drawing subpass, so
++    /// its first in-pass command only marks it open: its primary begins the pass when it executes
++    /// the secondary (`execute_deferred`).
+     fn ensure_pass_open(&mut self) {
+         if !self.pass_open {
+-            // SAFETY: the command buffer records outside any render pass and keeps each
+-            // attachment's texture until it retires; each attachment, and each stand-in, is in the
+-            // layout the pass names.
+-            unsafe { self.pass.begin(&self.core.device, self.command, false) };
++            if self.deferred.is_none() {
++                // SAFETY: the command buffer records outside any render pass and keeps each
++                // attachment's texture until it retires; each attachment, and each stand-in, is in
++                // the layout the pass names.
++                unsafe { self.pass.begin(&self.core.device, self.command, false) };
++            }
+             self.pass_open = true;
+         }
+     }
+@@ -5613,7 +5620,8 @@ impl RenderCommandEncoder {
+     /// Ends the pass's rendering, has `record` record into the command buffer, and begins the
+     /// rendering again, loading what it stored; the rendering's draws since it began are
+     /// unwritten again. When the rendering has not opened yet, `record` runs directly before the
+-    /// first begin with no interruption. Counted in
++    /// first begin with no interruption: an inline pass's, or the begin in a deferred pass's
++    /// primary that executes its secondary, whose stores it may still omit. Counted in
+     /// [`Metrics::rendering_interrupts`](crate::Metrics::rendering_interrupts).
+     fn interrupt(
+         &mut self,
+@@ -5627,7 +5635,14 @@ impl RenderCommandEncoder {
+             let building = (self.building.as_mut())
+                 .expect("an encoder holds its command buffer's recording until it ends");
+             let core = &*self.core;
+-            return record(building, core);
++            let recorded = record(building, core);
++            if self.deferred.is_some() {
++                // `record` recorded into the primary, ahead of the begin that will execute the
++                // secondary: what the command buffer holds bound is the primary's, and the
++                // secondary's draws bind their own again.
++                building.forget_bindings();
++            }
++            return recorded;
+         }
+         self.execute_deferred(false);
+         let building = (self.building.as_mut())
+diff --git a/crates/metal2vulkan-runtime/src/tests/draw.rs b/crates/metal2vulkan-runtime/src/tests/draw.rs
+index 2375ddc001356e7496d69e13c41308e9bcdd1c86..62308bddd92194f699908683229789a42591440f 100644
+--- a/crates/metal2vulkan-runtime/src/tests/draw.rs
++++ b/crates/metal2vulkan-runtime/src/tests/draw.rs
+@@ -4556,6 +4556,108 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
+         });
+     }
+ 
++    /// The same downsample in a pass that also holds a `Memoryless` scratch colour it neither
++    /// loads nor stores, Core Animation's form, whose drawing subpass records into a secondary so
++    /// its end may omit the scratch's store (`crate::render_encoder`'s deferred passes). On a
++    /// device without the feedback loop, the first draw's shadow copy records in the primary ahead
++    /// of the pass's begin: the rendering is never interrupted, its stores stay deferred, and the
++    /// second level is the first's blue. Without the loop on a device that has it, under
++    /// `M2V_TEST_NO_FEEDBACK_LOOP`; on a device with the loop the pass records inline and the test
++    /// checks the texels alone.
++    #[test]
++    fn every_device_samples_a_lower_level_in_a_scratch_pass_without_interrupting_it() {
++        let Some(library) = examples() else {
++            return;
++        };
++        let mut d = descriptor(&library, "first_level_fragment", PixelFormat::RGBA8Unorm);
++        d.color_attachments[1] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float));
++        each_device("attachment_levels_scratch", |name, _, device| {
++            let looped = device.core().feedback_loop;
++            let counters = device.counters();
++            for (class, first) in [(IndexClass::Texture, 4096), (IndexClass::Sampler, 1)] {
++                (device.grant_indices(class, first, 4))
++                    .unwrap_or_else(|error| panic!("{name}: {error}"));
++            }
++            let state = (device.new_render_pipeline_state(&d, |_| Ok(vec![CONSTEXPR])))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let chain = readable(&device, PixelFormat::RGBA8Unorm, 2, 4096);
++            let mut td =
++                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA16Float, SIDE, SIDE);
++            td.usage = TextureUsage::RENDER_TARGET;
++            td.storage_mode = StorageMode::Memoryless;
++            td.mipmap_level_count = 1;
++            let mut buffers = Buffers::new(&device);
++            let (positions, colors) = vertices(&device, &mut buffers);
++            let queue = device.new_command_queue(4).expect("a queue");
++            let command_buffer = queue.command_buffer().expect("a command buffer");
++            let mut first = pass(&chain, None);
++            first.color_attachments[0].clear_color = crate::ClearColor::new(0.0, 0.0, 1.0, 1.0);
++            (command_buffer.render_command_encoder(&first))
++                .unwrap_or_else(|error| panic!("{name}: {error}"))
++                .end_encoding();
++            // The scratch is a level's size: a pass's attachments share one extent.
++            td.width = SIDE / 2;
++            td.height = SIDE / 2;
++            let scratch = (device.new_texture(&td, Some(4097)))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let mut second = pass(&chain, None);
++            second.color_attachments[0].level = 1;
++            second.color_attachments[1].texture = Some(scratch);
++            second.color_attachments[1].load_action = crate::LoadAction::DontCare;
++            second.color_attachments[1].store_action = crate::StoreAction::DontCare;
++            let before = counters.metrics();
++            let mut encoder = (command_buffer.render_command_encoder(&second))
++                .unwrap_or_else(|error| panic!("{name}: {error}"));
++            let deferred = encoder.stores_deferred();
++            assert_eq!(
++                deferred, !looped,
++                "{name}: the scratch pass records into a secondary"
++            );
++            let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
++            draw(encoder.set_render_pipeline_state(&state));
++            draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
++            draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
++            draw(encoder.set_fragment_texture(Some(&chain), 0));
++            draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
++            assert_eq!(
++                encoder.stores_deferred(),
++                deferred,
++                "{name}: the first draw's copy keeps the stores deferred"
++            );
++            encoder.end_encoding();
++            let after = counters.metrics();
++            run(name, &command_buffer);
++            assert_eq!(
++                after.rendering_interrupts - before.rendering_interrupts,
++                0,
++                "{name}: the first draw's copy or move interrupts no rendering"
++            );
++            let copies = after.attachment_read_copies - before.attachment_read_copies;
++            assert_eq!(copies, u64::from(!looped), "{name}: copies into the shadow");
++            let side = SIDE / 2;
++            let mut bytes = vec![0; (side * side * 4) as usize];
++            let region = Region {
++                origin: [0; 3],
++                size: [side, side, 1],
++            };
++            (chain.get_bytes(
++                &mut bytes,
++                u64::from(side * 4),
++                u64::from(side * side * 4),
++                region,
++                1,
++                0,
++            ))
++            .expect("get_bytes");
++            let want: Vec<u8> = (0..side * side).flat_map(|_| rgba8(BLUE)).collect();
++            assert_eq!(
++                bytes, want,
++                "{name}: the second level, each texel the first's blue"
++            );
++            println!("{name}: feedback loop {looped}, deferred {deferred}, no interruption");
++        });
++    }
++
+     /// What Metal refuses is refused, and what a draw does not build is a gap.
+     #[test]
+     fn every_device_refuses_the_draws_it_does_not_build() {
