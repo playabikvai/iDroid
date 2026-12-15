@@ -60,7 +60,14 @@ adb shell "sh $M/kill-fast.sh; host() { grep -q gpu-host /proc/\$1/cmdline 2>/de
 # takes 4.5 ms. A fling past the Home Screen's last page blurs the screen several times a frame:
 # one frame in seven took over 16 ms, one in twenty with the render passes, the same picture;
 # disabling backdrop compute similarly avoids heavy compute dispatch bursts on mobile GPUs.
-GPU="--gpu $SOCKET --gpu-not cameracaptured --system-env CA_DISABLE_PRECOMPILED_PIPELINES=1 --system-env CA_DISABLE_COMPRESSED_CG_IMAGES=1 --system-env RB_DISABLE_GPU=1 --system-env CA_DISABLE_COMPUTE_BLUR=1 --system-env CA_DISABLE_BACKDROP_COMPUTE=1"
+# The variable blur's mip pyramid too (its base mip copied in 20 by 20 threadgroups, then
+# downsampled level by level, each behind a small capture pass): on a Mali-G610 MC2 those kernels
+# took about 155 ns a thread, some 207 ms of the 226 ms of compute in a sampled stretch (one base
+# mip of 26 by 12 groups, 20 ms), where a full-screen render pass takes about 2 ms. Core Animation
+# draws the same pyramid with render passes under CA_DISABLE_COMPUTE_CLASSIC_VAR_BLUR,
+# CA_DISABLE_COMPUTE_COPY_BASE_MIP and CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR, its own switches beside
+# CA_DISABLE_COMPUTE_BLUR's.
+GPU="--gpu $SOCKET --gpu-not cameracaptured --system-env CA_DISABLE_PRECOMPILED_PIPELINES=1 --system-env CA_DISABLE_COMPRESSED_CG_IMAGES=1 --system-env RB_DISABLE_GPU=1 --system-env CA_DISABLE_COMPUTE_BLUR=1 --system-env CA_DISABLE_BACKDROP_COMPUTE=1 --system-env CA_DISABLE_COMPUTE_CLASSIC_VAR_BLUR=1 --system-env CA_DISABLE_COMPUTE_COPY_BASE_MIP=1 --system-env CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1"
 if [ "${1:-}" = --sw ]; then GPU=; shift; fi
 # iOS draws as often as this device's screen refreshes at its fastest (REFRESH=60 for the
 # rate a phone of this model has): with the GPU, where a frame is cheap enough for it.

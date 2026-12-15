@@ -371,8 +371,8 @@ non-indexed draws whose vertex shader reads draw bases.
   an Adreno shader compiler crash, and shaders that read the attachment they draw into;
   RenderBox has not yet been re-tested with the in-place read fixes above).
 - Core Animation's compute kernels are slow on Adreno (an imageblock is emulated with
-  threadgroup memory and barriers). Its blurs are switched to render passes for that; the
-  backdrop's capture and the variable blur still run as kernels.
+  threadgroup memory and barriers). Its blurs, and the variable blur's mip pyramid, are switched
+  to render passes for that (`scripts/boot-gpu.sh`); the backdrop's capture still runs as kernels.
   `tests/guest/metalblur.m` times one of the kernels by itself.
 - Video: a YCbCr `444f` plane texture samples a wrong green on Adreno, and render targets
   of the `RGB84442P` plane format are refused.
