@@ -100,12 +100,12 @@ jobs:
           JAR="$ANDROID_HOME/platforms/android-36/android.jar"
           "$BT/aapt2" compile --dir app/res -o res.zip
           mkdir -p gen
-          "$BT/aapt2" link --rename-manifest-package dev.idroid.panel.perf --debug-mode -o perf.apk -I "$JAR" --manifest app/AndroidManifest.xml --java gen --version-code 519 --version-name 0.8-perf13 res.zip
+          "$BT/aapt2" link --rename-manifest-package dev.idroid.panel.perf --debug-mode -o perf.apk -I "$JAR" --manifest app/AndroidManifest.xml --java gen --version-code 520 --version-name 0.8-perf14 res.zip
           unzip -q baseline/*.apk 'assets/*' 'lib/*' classes.dex
           mv classes.dex baseline.dex
           # The app's code as scripts/build-apk.sh compiles it. app/ is the source of the baseline's
-          # (9554a14 with perf8-variant.patch); perf11 (kept in perf12 and perf13) adds Core Animation's variable blur
-          # switches to Gpu.options. The same sources without them are compiled too, to say
+          # (9554a14 with perf8-variant.patch); perf11 (kept since) adds Core Animation's variable blur
+          # switches to Gpu.options; perf14 adds CA_FORCE_TRIPLE_BUFFERED_LATENCY there and REIMS_VGPU_LOG to launch. The same sources without them are compiled too, to say
           # whether this compile reproduces the baseline's classes.dex.
           dex() {
             rm -rf "$1" && mkdir -p "$1/classes" "$1/dex"
@@ -114,14 +114,14 @@ jobs:
           }
           rm -rf prior && cp -R app/src prior
           G=prior/dev/idroid/panel/Gpu.java
-          sed -i -e '/CA_DISABLE_COMPUTE_CLASSIC_VAR_BLUR=1/d' -e '/CA_DISABLE_COMPUTE_COPY_BASE_MIP=1/d' -e '/CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1/d' \
+          sed -i -e '/CA_DISABLE_COMPUTE_CLASSIC_VAR_BLUR=1/d' -e '/CA_DISABLE_COMPUTE_COPY_BASE_MIP=1/d' -e '/CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR=1/d' -e '/CA_FORCE_TRIPLE_BUFFERED_LATENCY=1/d' -e '/REIMS_VGPU_LOG/d' \
             -e 's/"CA_DISABLE_BACKDROP_COMPUTE=1",$/"CA_DISABLE_BACKDROP_COMPUTE=1");/' "$G"
           dex build-prior prior
           dex build-dex app/src
           cp build-dex/dex/classes.dex classes.dex
           sha256sum baseline.dex build-prior/dex/classes.dex classes.dex
           if cmp -s baseline.dex build-prior/dex/classes.dex; then echo "the compile reproduces the baseline's classes.dex"; else echo "::warning::the compile does not reproduce the baseline's classes.dex byte for byte"; fi
-          for v in CA_DISABLE_COMPUTE_CLASSIC_VAR_BLUR CA_DISABLE_COMPUTE_COPY_BASE_MIP CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR CA_DISABLE_COMPUTE_BLUR CA_DISABLE_BACKDROP_COMPUTE; do
+          for v in CA_FORCE_TRIPLE_BUFFERED_LATENCY CA_DISABLE_COMPUTE_CLASSIC_VAR_BLUR CA_DISABLE_COMPUTE_COPY_BASE_MIP CA_DISABLE_COMPUTE_DOWNSAMPLE_BLUR CA_DISABLE_COMPUTE_BLUR CA_DISABLE_BACKDROP_COMPUTE; do
             grep -q "$v=1" classes.dex || { echo "::error::$v is not in classes.dex"; exit 1; }
           done
           ! grep -q CA_DISABLE_COMPUTE_COPY_BASE_MIP build-prior/dex/classes.dex || { echo "::error::the prior sources kept the new switches"; exit 1; }
@@ -144,14 +144,14 @@ jobs:
           KEY_PASS=${KEY_PASS:-$KS_PASS}
           ARGS=(--ks release.keystore --ks-pass "pass:$KS_PASS" --key-pass "pass:$KEY_PASS")
           [ -z "$KEY_ALIAS" ] || ARGS+=(--ks-key-alias "$KEY_ALIAS")
-          "$BT/apksigner" sign "${ARGS[@]}" --out iDroid-Performance-519-perf13-arm64.apk unsigned.apk
-          "$BT/apksigner" verify --print-certs iDroid-Performance-519-perf13-arm64.apk | grep -i "SHA-256 digest"
+          "$BT/apksigner" sign "${ARGS[@]}" --out iDroid-Performance-520-perf14-arm64.apk unsigned.apk
+          "$BT/apksigner" verify --print-certs iDroid-Performance-520-perf14-arm64.apk | grep -i "SHA-256 digest"
           rm -f release.keystore
-          sha256sum iDroid-Performance-519-perf13-arm64.apk
+          sha256sum iDroid-Performance-520-perf14-arm64.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: perf13-signed
-          path: iDroid-Performance-519-perf13-arm64.apk
+          name: perf14-signed
+          path: iDroid-Performance-520-perf14-arm64.apk
   # Attaches the APK this run signed to the release `release` names.
   publish:
     if: inputs.apk && inputs.release != ''
@@ -162,11 +162,11 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
       RELEASE: ${{ inputs.release }}
-      APK: iDroid-Performance-519-perf13-arm64.apk
+      APK: iDroid-Performance-520-perf14-arm64.apk
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: perf13-signed
+          name: perf14-signed
           path: out
       - name: Attach the signed APK
         run: |
